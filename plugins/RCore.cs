@@ -17,7 +17,7 @@ using ConVar;
 
 namespace Oxide.Plugins
 {
-    [Info("RCore", "rustcore.co", "1.5.0")]
+    [Info("RCore", "rustcore.co", "1.6.0")]
     [Description("Connects a Rust server to RustCore.co")]
     public class RCore : RustPlugin
     {
@@ -133,6 +133,13 @@ namespace Oxide.Plugins
         private const string TaskFileName = "RCore/tasks";
         private const string FingerprintFileName = "RCore/content";
         private const int MaxDrawingBytes = 4 * 1024 * 1024;
+        // A body tattoo PNG is 2048x1024; the game accepts up to 29 + w*h*4 bytes (8,388,637).
+        private const int MaxTattooBytes = 9 * 1024 * 1024;
+        // Tattoos are keyed by SteamID: the player's net id changes after die + disconnect.
+        private const string TattooNetIdPrefix = "tattoo:";
+        // FileStorage parts of BasePlayer tattoos (Skin Deep build): 64 head, 65 body.
+        private const ulong TattooHeadPart = 64UL;
+        private const ulong TattooBodyPart = 65UL;
         private const int MaxAudioBytes = 2 * 1024 * 1024;
         private const int MaxReconcileNetIds = 20000;
         private const float FrameBudgetSeconds = 0.003f;
@@ -288,7 +295,7 @@ namespace Oxide.Plugins
         {
             if (_engine != null)
             {
-                // Destroy() waits a frame unload needs workers gone now
+                // Destroy waits a frame unload needs workers gone now
                 UnityEngine.Object.DestroyImmediate(_engine.gameObject);
                 _engine = null;
             }
@@ -531,6 +538,7 @@ namespace Oxide.Plugins
             public NamedContentWorker NamedContent;
             public AudioWorker Audio;
             public RuntimeWorker Runtime;
+            public RustStatusWorker RustStatus;
 
             private GameObject _session;
             private SpoolStore _spool = new SpoolStore();
@@ -601,6 +609,7 @@ namespace Oxide.Plugins
                 NamedContent = _session.AddComponent<NamedContentWorker>();
                 Audio = _session.AddComponent<AudioWorker>();
                 Runtime = _session.AddComponent<RuntimeWorker>();
+                RustStatus = _session.AddComponent<RustStatusWorker>();
 
                 State.RequestSync(0.5f);
                 Drawings.RequestFullSync(8f);
@@ -616,7 +625,7 @@ namespace Oxide.Plugins
                 _session = null;
                 State = null; Queue = null; Chat = null;
                 Reports = null; Combat = null; Map = null; Positions = null; Drawings = null;
-                NamedContent = null; Audio = null; Runtime = null;
+                NamedContent = null; Audio = null; Runtime = null; RustStatus = null;
 
                 UnityEngine.Object.DestroyImmediate(session);
                 WriteSpool(true);
@@ -1825,7 +1834,7 @@ namespace Oxide.Plugins
                 return ContentKind.None;
             }
 
-            /// <summary>Cached per prefab, so the hot spawn hook never builds strings.</summary>
+            // Cached per prefab, so the hot spawn hook never builds strings.
             public static bool IsCassette(BaseEntity entity)
             {
                 if (entity == null) return false;
@@ -1894,7 +1903,7 @@ namespace Oxide.Plugins
                 Ready = true;
             }
 
-            /// <summary>Live members of <paramref name="set"/>; prunes entities destroyed without a kill hook.</summary>
+            // Live members of set; prunes entities destroyed without a kill hook.
             public List<BaseEntity> Live(HashSet<BaseEntity> set)
             {
                 var live = new List<BaseEntity>(set.Count);
@@ -1929,10 +1938,7 @@ namespace Oxide.Plugins
             }
         }
 
-        /// <summary>
-        /// Last value uploaded per content key, persisted so a restart does not re-upload every
-        /// sign, bag and cassette. Scoped to server + wipe; a new scope starts empty.
-        /// </summary>
+        // Last value uploaded per content key, per server and wipe, so a restart does not re-upload everything.
         private class ContentFingerprintStore
         {
             public string Scope;
@@ -1969,6 +1975,12 @@ namespace Oxide.Plugins
             return key != null && Fingerprints().TryGetValue(key, out stored) && string.Equals(stored, value, StringComparison.Ordinal);
         }
 
+        private bool TryGetFingerprint(string key, out string value)
+        {
+            value = null;
+            return key != null && Fingerprints().TryGetValue(key, out value);
+        }
+
         private void RememberFingerprint(string key, string value)
         {
             if (key == null || value == null) return;
@@ -1987,10 +1999,7 @@ namespace Oxide.Plugins
             if (TrySave(FingerprintFileName, _fingerprints, "content fingerprints")) _fingerprintsDirty = false;
         }
 
-        /// <summary>
-        /// Rust renames private members between builds, so a few reads go through reflection.
-        /// Lookups are cached per runtime type; a cached null means this build has no such member.
-        /// </summary>
+        // Private members renamed between Rust builds are read by reflection; a cached null means the member is missing.
         private static class Members
         {
             private const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
@@ -2010,17 +2019,9 @@ namespace Oxide.Plugins
             private static FieldInfo _pumpkinTextureIds;
             private static bool _photoResolved;
             private static FieldInfo _photoOverlayCrc;
-            private static bool _storageResolved;
-            private static object _oggType;
-            private static MethodInfo _typedGet;
-            private static MethodInfo _typedRemove;
-            private static MethodInfo _crcRemove;
             private static bool _paintedResolved;
             private static MemberInfo _paintedImageCrc;
             private static MethodInfo _paintedClearContent;
-            private static object _pngType;
-            private static MethodInfo _pngRemoveExact;
-            private static MethodInfo _pngRemove;
 
             public static uint SculptureCrcOf(BaseEntity entity) =>
                 ReadUInt(entity, Cached(SculptureCrcMembers, entity.GetType(), FindCrcMember));
@@ -2089,36 +2090,28 @@ namespace Oxide.Plugins
                 }
             }
 
-            /// <summary>
-            /// Wipe the image of a painted inventory item and drop its png from FileStorage.
-            /// Prefers the game's own ClearContent (the F7 UGC browser path); otherwise zeroes the CRC.
-            /// Returns false when this build exposes neither, so the task is not reported as done.
-            /// </summary>
+            // Prefers the game's ClearContent; otherwise zeroes the CRC and removes the blobs. False when neither exists.
             public static bool ClearPaintedImage(PaintedItemStorageEntity painted)
             {
                 ResolvePainted();
                 if (_paintedClearContent == null && _paintedImageCrc == null) return false;
 
-                uint crc = ReadUInt(painted, _paintedImageCrc);
                 if (_paintedClearContent != null)
                 {
                     try
                     {
                         _paintedClearContent.Invoke(painted, null);
+                        return true;
                     }
                     catch (Exception ex)
                     {
                         WarnThrottled("painted", $"ClearContent failed: {ex.GetBaseException().Message}");
                         if (_paintedImageCrc == null) return false;
-                        WriteZero(painted, _paintedImageCrc);
                     }
                 }
-                else
-                {
-                    WriteZero(painted, _paintedImageCrc);
-                }
 
-                if (crc != 0 && painted.net != null) RemovePngBlob(crc, painted.net.ID);
+                WriteZero(painted, _paintedImageCrc);
+                if (painted.net != null) RemoveAllBlobs(painted.net.ID, "painted");
                 return true;
             }
 
@@ -2130,63 +2123,14 @@ namespace Oxide.Plugins
                 var type = typeof(PaintedItemStorageEntity);
                 _paintedImageCrc = FindNamed(type, PaintedImageNames, IsIdType) ?? FindCrcMember(type);
                 _paintedClearContent = type.GetMethod("ClearContent", Flags, null, Type.EmptyTypes, null);
-
-                var enumType = typeof(FileStorage).GetNestedType("Type");
-                if (enumType == null || !enumType.IsEnum) return;
-                foreach (var name in Enum.GetNames(enumType))
-                {
-                    if (!string.Equals(name, "png", StringComparison.OrdinalIgnoreCase)) continue;
-                    _pngType = Enum.Parse(enumType, name);
-                    break;
-                }
-                if (_pngType == null) return;
-
-                _pngRemoveExact = typeof(FileStorage).GetMethod("RemoveExact",
-                    new[] { typeof(uint), enumType, typeof(NetworkableId), typeof(uint) });
-                _pngRemove = typeof(FileStorage).GetMethod("Remove",
-                    new[] { typeof(uint), enumType, typeof(NetworkableId) });
             }
 
-            private static void RemovePngBlob(uint crc, NetworkableId netId)
+            // FileStorage is keyed by (entity, part): Remove(NetworkableId, part) / RemoveAll(NetworkableId). Cassette ogg is part 0.
+            public static void RemoveAudioBlob(NetworkableId netId)
             {
                 try
                 {
-                    if (_pngRemoveExact != null)
-                        _pngRemoveExact.Invoke(FileStorage.server, new object[] { crc, _pngType, netId, 0u });
-                    else if (_pngRemove != null)
-                        _pngRemove.Invoke(FileStorage.server, new object[] { crc, _pngType, netId });
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("painted", $"FileStorage remove failed for {netId.Value}: {ex.GetBaseException().Message}");
-                }
-            }
-
-            /// <summary>Older builds only expose the typed Get(uint crc, FileStorage.Type, NetworkableId).</summary>
-            public static byte[] TypedAudioGet(uint crc, NetworkableId netId)
-            {
-                ResolveStorage();
-                if (_typedGet == null) return null;
-                try
-                {
-                    return _typedGet.Invoke(FileStorage.server, new object[] { crc, _oggType, netId }) as byte[];
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("audio", $"FileStorage typed read failed for {netId.Value}: {ex.GetBaseException().Message}");
-                    return null;
-                }
-            }
-
-            public static void RemoveAudioBlob(uint crc, NetworkableId netId)
-            {
-                ResolveStorage();
-                try
-                {
-                    if (_typedRemove != null)
-                        _typedRemove.Invoke(FileStorage.server, new object[] { crc, _oggType, netId });
-                    else if (_crcRemove != null)
-                        _crcRemove.Invoke(FileStorage.server, new object[] { crc });
+                    FileStorage.server.Remove(netId, 0UL);
                 }
                 catch (Exception ex)
                 {
@@ -2194,32 +2138,16 @@ namespace Oxide.Plugins
                 }
             }
 
-            private static void ResolveStorage()
+            private static void RemoveAllBlobs(NetworkableId netId, string area)
             {
-                if (_storageResolved) return;
-                _storageResolved = true;
-
-                var enumType = typeof(FileStorage).GetNestedType("Type");
-                if (enumType != null && enumType.IsEnum)
+                try
                 {
-                    foreach (var name in Enum.GetNames(enumType))
-                    {
-                        if (string.Equals(name, "ogg", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(name, "audio", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _oggType = Enum.Parse(enumType, name);
-                            break;
-                        }
-                    }
+                    FileStorage.server.RemoveAll(netId);
                 }
-
-                if (_oggType != null)
+                catch (Exception ex)
                 {
-                    var signature = new[] { typeof(uint), _oggType.GetType(), typeof(NetworkableId) };
-                    _typedGet = typeof(FileStorage).GetMethod("Get", signature);
-                    _typedRemove = typeof(FileStorage).GetMethod("Remove", signature);
+                    WarnThrottled(area, $"FileStorage remove failed for {netId.Value}: {ex.GetBaseException().Message}");
                 }
-                _crcRemove = typeof(FileStorage).GetMethod("Remove", new[] { typeof(uint) });
             }
 
             private static MemberInfo Cached(Dictionary<Type, MemberInfo> cache, Type type, Func<Type, MemberInfo> find)
@@ -2347,10 +2275,7 @@ namespace Oxide.Plugins
                 SaveCreatedTimeKey());
         }
 
-        /// <summary>
-        /// Facepunch / panel map convention: north (+Z) = low number, 0-based (A0 at NW).
-        /// Must match the grid overlay in web map-camera.ts.
-        /// </summary>
+        // North (+Z) = low number, A0 at NW. Must match the panel map grid.
         private static string GridLabel(Vector3 position)
         {
             float worldSize = Mathf.Max(1f, ConVar.Server.worldsize);
@@ -2404,12 +2329,35 @@ namespace Oxide.Plugins
             private const float RetryPause = 15f;
             private const float SculptureRescanInterval = 20f;
             private const float ReconcileInterval = 300f;
+            // Every online player's tattoo CRCs are compared this often (two uint reads each).
+            private const float TattooScanInterval = 10f;
+            // An artist seen this recently is credited with the next change (sessions end before the poll).
+            private const float TattooArtistMemory = 120f;
+            // A tattoo part the panel refused is not re-sent before this, unless it changes.
+            private const float TattooRejectPause = 600f;
+
+            private struct TattooArtistSeen
+            {
+                public string SteamId;
+                public float At;
+            }
+
+            private struct TattooRejected
+            {
+                public string Fingerprint;
+                public float RetryAt;
+            }
 
             private readonly Queue<DrawingUploadJob> _queue = new Queue<DrawingUploadJob>();
             private readonly Dictionary<string, string> _queuedFingerprints = new Dictionary<string, string>(StringComparer.Ordinal);
             private readonly List<string> _destroyBuffer = new List<string>(32);
             private readonly HashSet<string> _destroyPending = new HashSet<string>();
             private readonly HashSet<string> _pendingCapture = new HashSet<string>();
+            private readonly List<Dictionary<string, object>> _clearedBuffer = new List<Dictionary<string, object>>(8);
+            private readonly HashSet<string> _clearedPending = new HashSet<string>();
+            private readonly Dictionary<ulong, TattooArtistSeen> _tattooArtists = new Dictionary<ulong, TattooArtistSeen>();
+            private readonly Dictionary<string, TattooRejected> _tattooRejected = new Dictionary<string, TattooRejected>(StringComparer.Ordinal);
+            private float _nextTattooScanAt = -1f;
             private long _queuedBytes;
             private bool _uploadInFlight;
             private float _nextUploadAt;
@@ -2424,7 +2372,7 @@ namespace Oxide.Plugins
 
             protected override float Interval => 2f;
 
-            /// <summary>Soft cap: full-sync passes wait here so uploads drain first.</summary>
+            // Soft cap: full-sync passes wait here so uploads drain first.
             private bool QueueBusy => _queue.Count >= MaxQueuedJobs || _queuedBytes >= MaxQueuedBytes;
 
             public void RequestFullSync(float delay)
@@ -2433,10 +2381,7 @@ namespace Oxide.Plugins
                 _syncAt = UnityEngine.Time.realtimeSinceStartup + Mathf.Max(0.5f, delay);
             }
 
-            /// <summary>
-            /// FileStorage often gets the new CRC a beat after the paint hook, so read late and
-            /// retry once when the first read is empty.
-            /// </summary>
+            // The CRC lands in FileStorage shortly after the paint hook: read late, retry once if empty.
             public void ScheduleCapture(BaseEntity entity, string editorSteamId, int textureIndex, string kind)
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null || Instance == null) return;
@@ -2498,10 +2443,7 @@ namespace Oxide.Plugins
                 return Enqueue(BuildJob(firework, netId, editorSteamId, "firework", png, 0, key, fingerprint));
             }
 
-            /// <summary>
-            /// BaseSculpture stores lz4 SDF in FileStorage, not a PNG. The CRC is the fingerprint
-            /// and a generated preview is uploaded so the panel can list and track edits.
-            /// </summary>
+            // Sculptures store SDF, not a PNG: the CRC is the fingerprint and a preview is uploaded.
             public bool EnqueueSculpture(BaseEntity entity, string editorSteamId, bool force)
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null || !(entity is BaseSculpture)) return false;
@@ -2549,10 +2491,133 @@ namespace Oxide.Plugins
                     Reconcile();
                 }
 
-                if (_destroyBuffer.Count > 0 && !_goneInFlight)
+                ScanTattoos(now);
+
+                if ((_destroyBuffer.Count > 0 || _clearedBuffer.Count > 0) && !_goneInFlight)
                     FlushDestroy();
 
                 PumpUploads();
+            }
+
+            // No hook fires on tattoo changes: poll every online player per TattooScanInterval, players in a session every tick.
+            private void ScanTattoos(float now)
+            {
+                bool full = now >= _nextTattooScanAt;
+                if (full) _nextTattooScanAt = now + TattooScanInterval;
+
+                foreach (var player in BasePlayer.activePlayerList)
+                {
+                    if (player == null || player.IsDestroyed || player.net == null) continue;
+
+                    ulong id = player.userID;
+                    var artist = player.TattooArtist;
+                    if (artist != null)
+                        _tattooArtists[id] = new TattooArtistSeen { SteamId = artist.UserIDString, At = now };
+
+                    if (full || artist != null || _tattooArtists.ContainsKey(id))
+                        CheckTattoo(player, now);
+                }
+
+                if (full) PruneTattooArtists(now);
+            }
+
+            private void PruneTattooArtists(float now)
+            {
+                if (_tattooArtists.Count == 0) return;
+                List<ulong> stale = null;
+                foreach (var pair in _tattooArtists)
+                {
+                    if (now - pair.Value.At <= TattooArtistMemory) continue;
+                    if (stale == null) stale = new List<ulong>();
+                    stale.Add(pair.Key);
+                }
+                if (stale == null) return;
+                for (int i = 0; i < stale.Count; i++) _tattooArtists.Remove(stale[i]);
+            }
+
+            // Compare one player's tattoo parts with what the panel last acknowledged.
+            public void CheckTattoo(BasePlayer player, float now)
+            {
+                if (player == null || player.IsDestroyed || player.net == null) return;
+
+                string steamId = player.UserIDString;
+                bool blurred = player.HasFlag(BaseEntity.Flags.Reserved15);
+                string editor = null;
+                TattooArtistSeen seen;
+                if (_tattooArtists.TryGetValue(player.userID, out seen) && now - seen.At <= TattooArtistMemory)
+                    editor = seen.SteamId;
+
+                CheckTattooPart(player, steamId, 0, TattooHeadPart, player.tattooHeadCrc, blurred, editor);
+                CheckTattooPart(player, steamId, 1, TattooBodyPart, player.tattooBodyCrc, blurred, editor);
+            }
+
+            private void CheckTattooPart(BasePlayer player, string steamId, int face, ulong part, uint crc, bool blurred, string editor)
+            {
+                string netId = TattooNetIdPrefix + steamId;
+                string key = FaceKey(netId, face);
+
+                if (crc == 0)
+                {
+                    // Only a part the panel holds can be cleared there.
+                    string stored;
+                    if (Instance == null || !Instance.TryGetFingerprint(key, out stored) || stored == "0") return;
+                    if (!_clearedPending.Add(key)) return;
+                    _clearedBuffer.Add(new Dictionary<string, object>
+                    {
+                        ["netId"] = netId,
+                        ["textureIndex"] = face
+                    });
+                    return;
+                }
+
+                // Blur flag and body are part of the fingerprint; the backend dedupes the bytes.
+                bool female = player.IsFemale;
+                string fingerprint = crc.ToString(CultureInfo.InvariantCulture) + (blurred ? ":b" : ":v") + (female ? ":f" : ":m");
+                if (IsKnown(key, fingerprint)) return;
+
+                TattooRejected rejected;
+                if (_tattooRejected.TryGetValue(key, out rejected))
+                {
+                    if (rejected.Fingerprint == fingerprint && UnityEngine.Time.realtimeSinceStartup < rejected.RetryAt) return;
+                    _tattooRejected.Remove(key);
+                }
+
+                byte[] bytes;
+                try
+                {
+                    bytes = FileStorage.server.Get(player.net.ID, part, crc);
+                }
+                catch (Exception ex)
+                {
+                    WarnThrottled("tattoos", $"FileStorage read failed for {steamId}: {ex.GetBaseException().Message}");
+                    return;
+                }
+                if (bytes == null || bytes.Length == 0 || bytes.Length > MaxTattooBytes) return;
+
+                Vector3 pos = PositionOf(player);
+                Enqueue(new DrawingUploadJob
+                {
+                    EventId = NewEventId(),
+                    EntityNetId = netId,
+                    Kind = "tattoo",
+                    TextureIndex = face,
+                    EntityPrefab = "",
+                    EditorSteamId = editor ?? "",
+                    OwnerSteamId = steamId,
+                    PosX = pos.x,
+                    PosY = pos.y,
+                    PosZ = pos.z,
+                    Grid = GridLabel(pos),
+                    ContentHash = Sha256Hex(bytes),
+                    WipeIdentityKey = WipeIdentityKey(),
+                    Bytes = bytes,
+                    ContentType = "image/png",
+                    EditedAt = UtcNow(),
+                    FingerprintKey = key,
+                    Fingerprint = fingerprint,
+                    Blurred = blurred ? "true" : "false",
+                    TattooBody = female ? "female" : "male"
+                });
             }
 
             private IEnumerator RunFullSync()
@@ -2616,7 +2681,7 @@ namespace Oxide.Plugins
                     EnqueueFace(entity, null, kind, face, crcs[face], force: false);
             }
 
-            /// <summary>Sculpt edits have no hook, so CRCs are polled.</summary>
+            // Sculpt edits have no hook, so CRCs are polled.
             private IEnumerator RescanSculptures()
             {
                 _rescanRunning = true;
@@ -2647,7 +2712,7 @@ namespace Oxide.Plugins
                 }
             }
 
-            /// <summary>Marks paintables destroyed without a kill hook as gone.</summary>
+            // Marks paintables destroyed without a kill hook as gone.
             private void Reconcile()
             {
                 var index = Instance?._content;
@@ -2679,12 +2744,35 @@ namespace Oxide.Plugins
                 _destroyBuffer.RemoveRange(0, take);
                 for (int i = 0; i < batch.Count; i++) _destroyPending.Remove(batch[i]);
 
+                int takeCleared = Math.Min(MaxGoneBatch, _clearedBuffer.Count);
+                var cleared = _clearedBuffer.GetRange(0, takeCleared);
+                _clearedBuffer.RemoveRange(0, takeCleared);
+
+                var payload = new Dictionary<string, object> { ["netIds"] = batch };
+                if (cleared.Count > 0) payload["cleared"] = cleared;
+
                 _goneInFlight = true;
                 Send<JObject>(
                     DrawingsGonePath,
-                    new Dictionary<string, object> { ["netIds"] = batch },
-                    _ => { _goneInFlight = false; },
-                    (code, body) => { _goneInFlight = false; });
+                    payload,
+                    _ =>
+                    {
+                        _goneInFlight = false;
+                        // Acknowledged: remember the empty part so it is reported once.
+                        for (int i = 0; i < cleared.Count; i++)
+                        {
+                            string key = FaceKey((string)cleared[i]["netId"], (int)cleared[i]["textureIndex"]);
+                            _clearedPending.Remove(key);
+                            Instance?.RememberFingerprint(key, "0");
+                        }
+                    },
+                    (code, body) =>
+                    {
+                        _goneInFlight = false;
+                        // Not acknowledged: the next scan finds the part still empty and queues it again.
+                        for (int i = 0; i < cleared.Count; i++)
+                            _clearedPending.Remove(FaceKey((string)cleared[i]["netId"], (int)cleared[i]["textureIndex"]));
+                    });
             }
 
             private bool EnqueueFace(BaseEntity entity, string editorSteamId, string kind, int face, uint crc, bool force)
@@ -2787,6 +2875,9 @@ namespace Oxide.Plugins
                     ForgetQueued(job);
                     WarnThrottled("drawings", $"upload for entity {job.EntityNetId} failed with HTTP {code}");
                     _nextUploadAt = now + UploadSpacing;
+                    // Tattoos are polled, not hooked: without this a refused part is re-read and re-sent every scan.
+                    if (job.Kind == "tattoo")
+                        _tattooRejected[job.FingerprintKey] = new TattooRejected { Fingerprint = job.Fingerprint, RetryAt = now + TattooRejectPause };
                 }
 
                 PumpUploads();
@@ -2814,6 +2905,10 @@ namespace Oxide.Plugins
                 headers["X-Drawing-Wipe-Identity-Key"] = job.WipeIdentityKey;
                 headers["X-Drawing-Content-Type"] = job.ContentType ?? "image/png";
                 headers["X-Drawing-Edited-At"] = job.EditedAt;
+                if (job.Blurred != null)
+                    headers["X-Drawing-Blurred"] = job.Blurred;
+                if (job.TattooBody != null)
+                    headers["X-Drawing-Tattoo-Body"] = job.TattooBody;
                 return headers;
             }
 
@@ -2867,7 +2962,7 @@ namespace Oxide.Plugins
                 return signage != null ? signage.GetTextureCRCs() : null;
             }
 
-            /// <summary>FileStorage.Get(NetworkableId, ulong slot, uint crc); the slot is the face index.</summary>
+            // FileStorage.Get(NetworkableId, ulong slot, uint crc); the slot is the face index.
             private static byte[] ReadFace(NetworkableId netId, int face, uint crc)
             {
                 byte[] data;
@@ -2883,7 +2978,7 @@ namespace Oxide.Plugins
                 return data != null && data.Length > 0 && data.Length <= MaxDrawingBytes ? data : null;
             }
 
-            /// <summary>Falls back to net id ^ owner so a sculpture without a readable CRC still lists once.</summary>
+            // Falls back to net id ^ owner so a sculpture without a readable CRC still lists once.
             private static uint SculptureCrc(BaseEntity entity)
             {
                 uint crc = Members.SculptureCrcOf(entity);
@@ -2916,10 +3011,7 @@ namespace Oxide.Plugins
                     && data[3] == 0x47;
             }
 
-            /// <summary>
-            /// Ice/rock sculptures are 3D SDF with no paint texture. The CRC is encoded into a
-            /// small PNG so each edit gets a new content hash. The panel shows the item icon.
-            /// </summary>
+            // Sculptures have no texture: the CRC is encoded into a small PNG so each edit gets a new hash.
             private static byte[] RenderSculpturePlaceholderPng(uint crc)
             {
                 const int size = 256;
@@ -3050,12 +3142,14 @@ namespace Oxide.Plugins
             public string EditedAt;
             public string FingerprintKey;
             public string Fingerprint;
+            // Tattoos only: "true" / "false" when the player's blur flag is known.
+            public string Blurred;
+            // Tattoos only: "male" / "female", the body the part is drawn on (BasePlayer.IsFemale).
+            public string TattooBody;
             public int Attempts;
         }
 
-        /// <summary>
-        /// Text PGC: vending shop names + sleeping bag / bed nicknames.
-        /// </summary>
+        // Vending shop names and sleeping bag / bed nicknames.
         private class NamedContentWorker : RCoreWorker
         {
             private const int MaxPending = 5000;
@@ -3066,7 +3160,7 @@ namespace Oxide.Plugins
             private const float ChainDelay = 1.5f;
 
             private readonly Dictionary<string, NamedContentItemDto> _pending = new Dictionary<string, NamedContentItemDto>(StringComparer.Ordinal);
-            /// <summary>netId → last title sent or queued, compared without allocating.</summary>
+            // netId -> last title sent or queued, compared without allocating.
             private readonly Dictionary<ulong, string> _titles = new Dictionary<ulong, string>();
             private readonly List<string> _destroyBuffer = new List<string>(32);
             private readonly HashSet<string> _destroyPending = new HashSet<string>();
@@ -3100,7 +3194,7 @@ namespace Oxide.Plugins
                 Instance?.ForgetFingerprint(NamedKey(netId));
             }
 
-            /// <summary>Queues the entity when its title differs from the last one sent or queued.</summary>
+            // Queues the entity when its title differs from the last one sent or queued.
             public void ObserveEntity(BaseEntity entity)
             {
                 string kind;
@@ -3204,7 +3298,7 @@ namespace Oxide.Plugins
                 if (QueueItem(entity, netId, kind, title)) _titles[id] = title;
             }
 
-            /// <summary>Picks up renames after placement; there is no rename hook for bags and shops.</summary>
+            // Picks up renames after placement; there is no rename hook for bags and shops.
             private void Rescan()
             {
                 var index = Instance?._content;
@@ -3376,10 +3470,7 @@ namespace Oxide.Plugins
             }
         }
 
-        /// <summary>
-        /// Voice Props cassettes: FileStorage ogg blob → POST /api/ingest/audio, with the
-        /// cassette's audio CRC as the change fingerprint.
-        /// </summary>
+        // Cassette audio: FileStorage ogg blob, audio CRC as the change fingerprint.
         private class AudioWorker : RCoreWorker
         {
             private const int MaxQueuedJobs = 64;
@@ -3391,7 +3482,7 @@ namespace Oxide.Plugins
             private const float RetryPause = 15f;
 
             private readonly Queue<AudioUploadJob> _queue = new Queue<AudioUploadJob>();
-            /// <summary>netId → audio CRC last sent or queued.</summary>
+            // netId -> audio CRC last sent or queued.
             private readonly Dictionary<ulong, uint> _crcByNetId = new Dictionary<ulong, uint>();
             private readonly List<string> _destroyBuffer = new List<string>(32);
             private readonly HashSet<string> _destroyPending = new HashSet<string>();
@@ -3425,7 +3516,7 @@ namespace Oxide.Plugins
                 ForgetCrc(netId);
             }
 
-            /// <summary>Forget the cached CRC after panel audio_clear (entity kept, bytes wiped).</summary>
+            // Forget the cached CRC after panel audio_clear (entity kept, bytes wiped).
             public void ForgetCrc(string netId)
             {
                 if (string.IsNullOrEmpty(netId)) return;
@@ -3699,7 +3790,6 @@ namespace Oxide.Plugins
                 {
                     WarnThrottled("audio", $"FileStorage read failed for {netId.Value}: {ex.Message}");
                 }
-                if (data == null || data.Length == 0) data = Members.TypedAudioGet(crc, netId);
                 return data != null && data.Length > 0 && data.Length <= MaxAudioBytes ? data : null;
             }
 
@@ -3769,6 +3859,285 @@ namespace Oxide.Plugins
             [JsonProperty("grid", NullValueHandling = NullValueHandling.Ignore)] public string Grid;
             [JsonProperty("ownerSteamId", NullValueHandling = NullValueHandling.Ignore)] public string OwnerSteamId;
             [JsonProperty("wipeIdentityKey")] public string WipeIdentityKey;
+        }
+
+        // Premium, Verified and Rust+ status for the heartbeat roster. Read-only; unknown stays null and is not sent.
+        private class RustStatusWorker : RCoreWorker
+        {
+            private const float FirstReadDelay = 15f;
+            private const float PremiumInterval = 300f;
+            private const float PairingInterval = 300f;
+            private const float VerifiedInterval = 1800f;
+            private const float VerifiedRetry = 300f;
+            private const float VerifiedTimeout = 60f;
+            private const int VerifiedBatch = 100;
+
+            private class Entry
+            {
+                public float SeenAt;
+                public bool? Premium;
+                public float PremiumAt = -1f;
+                public bool? Verified;
+                public float VerifiedAt = -1f;
+                public bool? Paired;
+                public bool? Locked;
+                public float PairingAt = -1f;
+            }
+
+            private static bool _resolved;
+            private static FieldInfo _tokensField;
+            private static MethodInfo _queryInt;
+            private static FieldInfo _channelCountsField;
+
+            private readonly Dictionary<ulong, Entry> _entries = new Dictionary<ulong, Entry>();
+            private readonly HashSet<ulong> _live = new HashSet<ulong>();
+            private readonly object _verifiedLock = new object();
+            private List<ulong> _verifiedBatch;
+            private float _verifiedSentAt;
+            private Dictionary<ulong, bool> _verifiedResult;
+            private bool _verifiedFailed;
+
+            protected override float Interval => 5f;
+
+            protected override void Tick()
+            {
+                if (Instance == null) return;
+                float now = UnityEngine.Time.realtimeSinceStartup;
+                ApplyVerifiedResult(now);
+
+                bool serverVerified = ConVar.Server.verified;
+                List<ulong> needVerified = null;
+                _live.Clear();
+
+                foreach (var player in BasePlayer.activePlayerList)
+                {
+                    if (player == null || !player.IsConnected) continue;
+                    ulong id = player.userID;
+                    _live.Add(id);
+
+                    Entry entry;
+                    if (!_entries.TryGetValue(id, out entry))
+                    {
+                        entry = new Entry { SeenAt = now };
+                        _entries[id] = entry;
+                    }
+                    // Premium is fetched asynchronously on connect; read once it had time to land.
+                    if (now - entry.SeenAt < FirstReadDelay) continue;
+
+                    if (entry.PremiumAt < 0f || now - entry.PremiumAt >= PremiumInterval)
+                    {
+                        entry.Premium = ReadPremium(id);
+                        entry.PremiumAt = now;
+                    }
+                    if (entry.PairingAt < 0f || now - entry.PairingAt >= PairingInterval)
+                    {
+                        ReadPairing(id, entry);
+                        entry.PairingAt = now;
+                    }
+                    if (serverVerified)
+                    {
+                        // The join gate already checked every connected player.
+                        entry.Verified = true;
+                        entry.VerifiedAt = now;
+                    }
+                    else if (entry.VerifiedAt < 0f || now - entry.VerifiedAt >= VerifiedInterval)
+                    {
+                        if (needVerified == null) needVerified = new List<ulong>();
+                        if (needVerified.Count < VerifiedBatch) needVerified.Add(id);
+                    }
+                }
+
+                if (_entries.Count > _live.Count)
+                {
+                    var gone = new List<ulong>();
+                    foreach (var id in _entries.Keys)
+                        if (!_live.Contains(id)) gone.Add(id);
+                    for (int i = 0; i < gone.Count; i++) _entries.Remove(gone[i]);
+                }
+
+                if (needVerified != null) RequestVerified(needVerified, now);
+            }
+
+            public void Fill(PlayerDto dto, ulong id)
+            {
+                Entry entry;
+                if (_entries.TryGetValue(id, out entry))
+                {
+                    dto.RustPremium = entry.Premium;
+                    dto.RustVerified = entry.Verified;
+                    dto.RustPlusPaired = entry.Paired;
+                    dto.RustPlusLocked = entry.Locked;
+                }
+                dto.RustPlusConnected = ReadRustPlusConnected(id);
+            }
+
+            private static bool? ReadPremium(ulong id)
+            {
+                try
+                {
+                    return PremiumSubscription.IsSubscribed(id);
+                }
+                catch (Exception ex)
+                {
+                    WarnThrottled("rust-status", $"premium read failed: {ex.GetBaseException().Message}");
+                    return null;
+                }
+            }
+
+            // Read-only: never GetOrGenerateAppToken, it inserts a token when none exists.
+            private static void ReadPairing(ulong id, Entry entry)
+            {
+                Resolve();
+                object db = _tokensField != null ? _tokensField.GetValue(null) : null;
+                if (db == null || _queryInt == null)
+                {
+                    entry.Paired = null;
+                    entry.Locked = null;
+                    return;
+                }
+                try
+                {
+                    int token = (int)_queryInt.Invoke(db, new object[] { "SELECT token FROM data WHERE userid = ?", id });
+                    int locked = (int)_queryInt.Invoke(db, new object[] { "SELECT locked FROM data WHERE userid = ?", id });
+                    entry.Paired = token != 0;
+                    entry.Locked = locked != 0;
+                }
+                catch (Exception ex)
+                {
+                    WarnThrottled("rust-status", $"Rust+ token read failed: {ex.GetBaseException().Message}");
+                    entry.Paired = null;
+                    entry.Locked = null;
+                }
+            }
+
+            private static bool? ReadRustPlusConnected(ulong id)
+            {
+                try
+                {
+                    if (!CompanionServer.Server.IsEnabled) return null;
+                    Resolve();
+                    var listener = CompanionServer.Server.Listener;
+                    var counts = listener != null && _channelCountsField != null
+                        ? _channelCountsField.GetValue(listener) as Dictionary<ulong, int>
+                        : null;
+                    if (counts == null) return null;
+                    lock (counts)
+                    {
+                        int channels;
+                        return counts.TryGetValue(id, out channels) && channels > 0;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WarnThrottled("rust-status", $"Rust+ channel read failed: {ex.GetBaseException().Message}");
+                    return null;
+                }
+            }
+
+            // The continuation may run off the main thread; Tick applies the result.
+            private void RequestVerified(List<ulong> ids, float now)
+            {
+                lock (_verifiedLock)
+                {
+                    if (_verifiedBatch != null && now - _verifiedSentAt < VerifiedTimeout) return;
+                    _verifiedBatch = ids;
+                    _verifiedSentAt = now;
+                    _verifiedResult = null;
+                    _verifiedFailed = false;
+                }
+                try
+                {
+                    var task = VerifiedUtil.CheckIfPlayersAreVerified(ids);
+                    task.ContinueWith(t =>
+                    {
+                        lock (_verifiedLock)
+                        {
+                            if (!ReferenceEquals(_verifiedBatch, ids)) return;
+                            if (t.IsFaulted || t.IsCanceled || t.Result == null)
+                            {
+                                _verifiedFailed = true;
+                                return;
+                            }
+                            var copy = new Dictionary<ulong, bool>();
+                            foreach (var pair in t.Result) copy[pair.Key] = pair.Value;
+                            _verifiedResult = copy;
+                        }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    WarnThrottled("rust-status", $"verified check failed: {ex.GetBaseException().Message}");
+                    lock (_verifiedLock) _verifiedFailed = true;
+                }
+            }
+
+            private void ApplyVerifiedResult(float now)
+            {
+                List<ulong> batch;
+                Dictionary<ulong, bool> result;
+                bool failed;
+                lock (_verifiedLock)
+                {
+                    if (_verifiedBatch == null) return;
+                    bool timedOut = now - _verifiedSentAt >= VerifiedTimeout;
+                    if (_verifiedResult == null && !_verifiedFailed && !timedOut) return;
+                    batch = _verifiedBatch;
+                    result = _verifiedResult;
+                    failed = result == null;
+                    _verifiedBatch = null;
+                    _verifiedResult = null;
+                    _verifiedFailed = false;
+                }
+
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    Entry entry;
+                    if (!_entries.TryGetValue(batch[i], out entry)) continue;
+                    if (failed)
+                    {
+                        // Keep what we knew; try again sooner than the normal interval.
+                        entry.VerifiedAt = now - VerifiedInterval + VerifiedRetry;
+                        continue;
+                    }
+                    bool verified;
+                    entry.Verified = result.TryGetValue(batch[i], out verified) ? verified : (bool?)null;
+                    entry.VerifiedAt = now;
+                }
+                if (failed) WarnThrottled("rust-status", "verified check did not answer; retrying in 5 minutes");
+            }
+
+            // Carbon publicizes Assembly-CSharp at runtime, so look up Public and NonPublic.
+            private static void Resolve()
+            {
+                if (_resolved) return;
+                _resolved = true;
+                const BindingFlags StaticAny = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                const BindingFlags InstanceAny = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+                _tokensField = typeof(UserPersistance).GetField("tokens", StaticAny);
+                if (_tokensField != null)
+                {
+                    // Facepunch.Sqlite.Database.Query<TResult, TArg>(string sql, TArg arg), by reflection so
+                    // the plugin does not need a compile-time reference to Facepunch.Sqlite.
+                    foreach (var method in _tokensField.FieldType.GetMethods(BindingFlags.Instance | BindingFlags.Public))
+                    {
+                        if (method.Name != "Query" || !method.IsGenericMethodDefinition) continue;
+                        var generic = method.GetGenericArguments();
+                        var parameters = method.GetParameters();
+                        if (generic.Length != 2 || parameters.Length != 2) continue;
+                        if (parameters[0].ParameterType != typeof(string) || parameters[1].ParameterType != generic[1]) continue;
+                        if (method.ReturnType != generic[0]) continue;
+                        _queryInt = method.MakeGenericMethod(typeof(int), typeof(ulong));
+                        break;
+                    }
+                }
+                _channelCountsField = typeof(CompanionServer.Listener).GetField("_playerChannelCounts", InstanceAny);
+
+                if (_tokensField == null || _queryInt == null)
+                    WarnThrottled("rust-status", "Rust+ token table not found on this build; pairing stays unknown");
+                if (_channelCountsField == null)
+                    WarnThrottled("rust-status", "Rust+ channel counts not found on this build; connection stays unknown");
+            }
         }
 
         private class QueueWorker : RCoreWorker
@@ -4063,10 +4432,7 @@ namespace Oxide.Plugins
             }
         }
 
-        /// <summary>
-        /// An inventory cassette destroyed through the item (F1 destroy, drop-clear) can skip
-        /// the entity kill path, so resolve its held entity here.
-        /// </summary>
+        // A cassette destroyed through its item can skip the entity kill path.
         private void OnItemRemove(Item item)
         {
             if (item?.info == null) return;
@@ -4372,6 +4738,7 @@ namespace Oxide.Plugins
                 ["teleport"] = HandleTeleportTask,
                 ["give"] = HandleGiveTask,
                 ["drawing_clear"] = HandleDrawingClearTask,
+                ["drawing_blur"] = HandleDrawingBlurTask,
                 ["named_content_clear"] = HandleNamedContentClearTask,
                 ["audio_clear"] = HandleAudioClearTask,
                 ["action"] = HandleActionTask
@@ -4471,6 +4838,9 @@ namespace Oxide.Plugins
         private TaskResult HandleDrawingClearTask(JToken raw)
         {
             var task = Parse<DrawingClearTaskDto>(raw);
+            if (task?.EntityNetId != null && task.EntityNetId.StartsWith(TattooNetIdPrefix, StringComparison.Ordinal))
+                return ClearTattoo(task.EntityNetId, task.TextureIndex);
+
             BaseEntity ent;
             TaskResult error;
             if (!TryFindTaskEntity(task?.EntityNetId, out ent, out error)) return error;
@@ -4502,6 +4872,95 @@ namespace Oxide.Plugins
             }
 
             return TaskResult.Ok();
+        }
+
+        // ApplyTattoo with an empty part clears it; the kept part is passed back unchanged (same CRC).
+        private TaskResult ClearTattoo(string tattooNetId, int? textureIndex)
+        {
+            BasePlayer player;
+            TaskResult error;
+            if (!TryResolveTattooOwner(tattooNetId, out player, out error)) return error;
+            if (player.TattooArtist != null)
+                return TaskResult.Fail("SESSION_OPEN", "the player is in a tattoo session; try again after it ends");
+
+            int face = textureIndex ?? -1;
+            if (face > 1) return TaskResult.Fail("BAD_ENTITY", "tattoo part must be 0 (head) or 1 (body)");
+
+            byte[] head = null;
+            byte[] body = null;
+            try
+            {
+                // face 0 clears the head (keep body), face 1 the body (keep head), -1 both.
+                if (face == 0 && !TryReadTattooPart(player, TattooBodyPart, player.tattooBodyCrc, out body))
+                    return TaskResult.Fail("CLEAR_FAILED", "could not read the body tattoo to keep it");
+                if (face == 1 && !TryReadTattooPart(player, TattooHeadPart, player.tattooHeadCrc, out head))
+                    return TaskResult.Fail("CLEAR_FAILED", "could not read the head tattoo to keep it");
+
+                player.ApplyTattoo(player, head, body);
+            }
+            catch (Exception ex)
+            {
+                return TaskResult.Fail("CLEAR_FAILED", ex.Message);
+            }
+
+            _engine?.Drawings?.CheckTattoo(player, UnityEngine.Time.realtimeSinceStartup);
+            return TaskResult.Ok();
+        }
+
+        // Blur / unblur a player's tattoos: BaseEntity.Flags.Reserved15, as `entid blur` and Facepunch moderation set it.
+        private TaskResult HandleDrawingBlurTask(JToken raw)
+        {
+            var task = Parse<DrawingBlurTaskDto>(raw);
+            if (task?.EntityNetId == null || !task.EntityNetId.StartsWith(TattooNetIdPrefix, StringComparison.Ordinal))
+                return TaskResult.Fail("UNSUPPORTED", "blur is only supported for tattoos");
+            if (task.Blurred == null) return TaskResult.Fail("BAD_PAYLOAD", "blurred missing");
+
+            BasePlayer player;
+            TaskResult error;
+            if (!TryResolveTattooOwner(task.EntityNetId, out player, out error)) return error;
+
+            try
+            {
+                player.SetFlag(BaseEntity.Flags.Reserved15, task.Blurred.Value);
+            }
+            catch (Exception ex)
+            {
+                return TaskResult.Fail("BLUR_FAILED", ex.Message);
+            }
+
+            _engine?.Drawings?.CheckTattoo(player, UnityEngine.Time.realtimeSinceStartup);
+            return TaskResult.Ok();
+        }
+
+        // Tattoos stay on sleepers, so the owner may be offline but still in the world.
+        private static bool TryResolveTattooOwner(string tattooNetId, out BasePlayer player, out TaskResult error)
+        {
+            player = null;
+            error = null;
+            ulong steamId;
+            string raw = tattooNetId.Substring(TattooNetIdPrefix.Length);
+            if (!ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out steamId))
+            {
+                error = TaskResult.Fail("BAD_ENTITY", tattooNetId);
+                return false;
+            }
+
+            player = BasePlayer.FindAwakeOrSleepingByID(steamId);
+            if (player == null || player.IsDestroyed || player.net == null)
+            {
+                player = null;
+                error = TaskResult.Fail("NO_TARGET", "player is not in the world");
+                return false;
+            }
+            return true;
+        }
+
+        private static bool TryReadTattooPart(BasePlayer player, ulong part, uint crc, out byte[] png)
+        {
+            png = null;
+            if (crc == 0) return true;
+            png = FileStorage.server.Get(player.net.ID, part, crc);
+            return png != null && png.Length > 0;
         }
 
         private TaskResult HandleNamedContentClearTask(JToken raw)
@@ -4592,7 +5051,7 @@ namespace Oxide.Plugins
 
             uint previous = Members.CassetteAudioIdOf(entity);
             Members.ClearCassetteAudioId(entity);
-            if (previous != 0 && entity.net != null) Members.RemoveAudioBlob(previous, entity.net.ID);
+            if (previous != 0 && entity.net != null) Members.RemoveAudioBlob(entity.net.ID);
 
             entity.SendNetworkUpdate();
             return true;
@@ -4861,7 +5320,6 @@ namespace Oxide.Plugins
         #region Addon Runtime
 
         // Addon logic lives in the backend, the plugin only runs the primitives below.
-        // See PROTOCOL_V2.md "Addon runtime".
 
         private const int RuntimeVersion = 1;
         private const string RuntimeFileName = "RCore/runtime";
@@ -6358,7 +6816,7 @@ namespace Oxide.Plugins
                     _afkTrackers[player.userID] = new AfkTracker { LastPosition = position, LastMoveTime = now };
                 }
 
-                players.Add(new PlayerDto
+                var dto = new PlayerDto
                 {
                     SteamId = player.UserIDString,
                     Name = player.displayName ?? "Unknown",
@@ -6371,7 +6829,9 @@ namespace Oxide.Plugins
                     IsAdmin = player.IsAdmin,
                     AfkSeconds = afkSeconds,
                     Status = "online"
-                });
+                };
+                _engine?.RustStatus?.Fill(dto, player.userID);
+                players.Add(dto);
             }
 
             var queue = ServerMgr.Instance?.connectionQueue;
@@ -6795,6 +7255,15 @@ namespace Oxide.Plugins
         {
             [JsonProperty("entityNetId")] public string EntityNetId { get; set; }
             [JsonProperty("drawingId")] public string DrawingId { get; set; }
+            // Tattoos only: 0 head, 1 body. Absent = both parts.
+            [JsonProperty("textureIndex")] public int? TextureIndex { get; set; }
+        }
+
+        private class DrawingBlurTaskDto
+        {
+            [JsonProperty("entityNetId")] public string EntityNetId { get; set; }
+            [JsonProperty("drawingId")] public string DrawingId { get; set; }
+            [JsonProperty("blurred")] public bool? Blurred { get; set; }
         }
 
         private class NamedContentClearTaskDto
@@ -6843,6 +7312,13 @@ namespace Oxide.Plugins
             [JsonProperty("isAdmin")] public bool IsAdmin { get; set; }
             [JsonProperty("afkSeconds")] public long AfkSeconds { get; set; }
             [JsonProperty("status")] public string Status { get; set; }
+
+            // Rust account status. Null = unknown, and then not sent at all.
+            [JsonProperty("rustPremium", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPremium { get; set; }
+            [JsonProperty("rustVerified", NullValueHandling = NullValueHandling.Ignore)] public bool? RustVerified { get; set; }
+            [JsonProperty("rustPlusPaired", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusPaired { get; set; }
+            [JsonProperty("rustPlusLocked", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusLocked { get; set; }
+            [JsonProperty("rustPlusConnected", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusConnected { get; set; }
         }
 
         private class ChatItemDto
