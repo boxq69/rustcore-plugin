@@ -4921,7 +4921,8 @@ namespace Oxide.Plugins
 
             try
             {
-                player.SetFlag(BaseEntity.Flags.Reserved15, task.Blurred.Value);
+                using (var flags = player.StartSetFlags(BaseEntity.FlagsUpdateMode.SendNetworkUpdate_Flags))
+                    flags.Set(BaseEntity.Flags.Reserved15, task.Blurred.Value);
             }
             catch (Exception ex)
             {
