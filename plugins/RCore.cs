@@ -17,7 +17,7 @@ using ConVar;
 
 namespace Oxide.Plugins
 {
-    [Info("RCore", "rustcore.co", "1.6.0")]
+    [Info("RCore", "rustcore.co", "1.6.1")]
     [Description("Connects a Rust server to RustCore.co")]
     public class RCore : RustPlugin
     {
