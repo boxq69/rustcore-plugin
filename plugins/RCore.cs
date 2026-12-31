@@ -1,10 +1,11 @@
+// Reference: Facepunch.Sqlite
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Reflection;
 using System.Text;
+using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Oxide.Core;
@@ -17,7 +18,7 @@ using ConVar;
 
 namespace Oxide.Plugins
 {
-    [Info("RCore", "rustcore.co", "1.6.1")]
+    [Info("RCore", "rustcore.co", "1.7.0")]
     [Description("Connects a Rust server to RustCore.co")]
     public class RCore : RustPlugin
     {
@@ -70,17 +71,37 @@ namespace Oxide.Plugins
                 ["Ban.Announced"] = "<color=#ff5555>{0}</color> received a ban {1}. Reason: {2}",
                 ["Unmute.Announced"] = "<color=#55ff55>{0}</color> is no longer muted.",
                 ["Unban.Announced"] = "<color=#55ff55>{0}</color> is no longer banned.",
+                ["Mute.DefaultReason"] = "Rule Violation",
+                ["Ban.Kick"] = "Banned: {0}",
+                ["Ban.DefaultReason"] = "Banned",
+                ["Admin.Message"] = "<color=#C4A882><size=12>Message from Administrator {0}</size></color>\n{1}",
+                ["Admin.PrivateMessage"] = "<color=#C4A882><size=12>Private message from Administrator {0}</size></color>\n{1}",
+                ["Admin.DefaultName"] = "Admin",
+                ["Time.Permanent"] = "Permanent",
+                ["Time.Permanently"] = "permanently",
+                ["Time.For"] = "for {0}",
+                ["Time.DaysHours"] = "{0}d {1}h",
+                ["Time.HoursMinutes"] = "{0}h {1}m",
+                ["Time.MinutesSeconds"] = "{0}m {1}s",
+                ["Command.NoPermission"] = "You do not have permission to use this command.",
+                ["Command.PairUsage"] = "Usage: rcore.pair <CODE>",
+                ["Command.PairStarted"] = "Pairing started. Check the server console.",
+                ["Command.Starting"] = "RCore is still starting. Try again shortly.",
+                ["Command.NotLinked"] = "This server is not connected to RustCore.",
+                ["Command.Unlinked"] = "This server is no longer connected to RustCore. Run rcore.pair <CODE> to connect it again.",
                 ["Kick.Default"] = "Kicked by an administrator",
                 ["Autokick.Default"] = "You are not allowed on this server.",
-                ["Autokick.Unavailable"] = "Unable to verify access right now. Please try again shortly.",
                 ["Runtime.Unavailable"] = "This feature is unavailable right now. Please try again later.",
                 ["Runtime.Cooldown"] = "Please wait {0}s before using this command again."
             }, this);
         }
 
-        private string Message(string key, BasePlayer player, params object[] args)
+        private string Message(string key, BasePlayer player, params object[] args) =>
+            MessageFor(key, player?.UserIDString, args);
+
+        private string MessageFor(string key, string steamId, params object[] args)
         {
-            string template = lang.GetMessage(key, this, player?.UserIDString);
+            string template = lang.GetMessage(key, this, steamId);
             if (args.Length == 0) return template;
             try { return string.Format(template, args); }
             catch (FormatException)
@@ -89,7 +110,7 @@ namespace Oxide.Plugins
                 return template;
             }
         }
-        
+
         #endregion
 
         #region State
@@ -133,18 +154,20 @@ namespace Oxide.Plugins
         private const string TaskFileName = "RCore/tasks";
         private const string FingerprintFileName = "RCore/content";
         private const int MaxDrawingBytes = 4 * 1024 * 1024;
-        // A body tattoo PNG is 2048x1024; the game accepts up to 29 + w*h*4 bytes (8,388,637).
+        // 2048x1024 body texture
         private const int MaxTattooBytes = 9 * 1024 * 1024;
-        // Tattoos are keyed by SteamID: the player's net id changes after die + disconnect.
         private const string TattooNetIdPrefix = "tattoo:";
-        // FileStorage parts of BasePlayer tattoos (Skin Deep build): 64 head, 65 body.
+        // FileStorage slots
         private const ulong TattooHeadPart = 64UL;
         private const ulong TattooBodyPart = 65UL;
         private const int MaxAudioBytes = 2 * 1024 * 1024;
         private const int MaxReconcileNetIds = 20000;
         private const float FrameBudgetSeconds = 0.003f;
         private const float WarnInterval = 300f;
+        private const float DuplicateNoticeInterval = 600f;
         private const float SpoolWriteDelay = 5f;
+        private const float SpoolRecoverDelay = 5f;
+        private const int MaxInlineSpoolItems = 200;
 
         private const ulong SteamIdBase = 76561197960265728UL;
         private const float RequestTimeoutSeconds = 10f;
@@ -157,6 +180,7 @@ namespace Oxide.Plugins
         private const int MapOceanMarginPx = 500;
         private const float MapRenderTargetPx = 2048f;
         private const float QueuePollInterval = 5f;
+        private const int QueueTimeoutSeconds = 5;
         private const float ChatFlushInterval = 3f;
         private const float ReportsFlushInterval = 5f;
         private const float CombatFlushInterval = 10f;
@@ -186,6 +210,7 @@ namespace Oxide.Plugins
 
         private const string CodeServerDeleted = "SERVER_DELETED";
         private const string CodeKeyRevoked = "KEY_REVOKED";
+        private const string CodeDuplicateServer = "DUPLICATE_SERVER";
 #if CARBON
         private const string Framework = "carbon";
 #else
@@ -202,7 +227,6 @@ namespace Oxide.Plugins
 
         private int _keyGeneration;
 
-        private bool _commandsRegistered;
         private bool _pendingWipe;
         private bool _tasksDirty;
 
@@ -211,16 +235,16 @@ namespace Oxide.Plugins
         private readonly Dictionary<ulong, AfkTracker> _afkTrackers = new Dictionary<ulong, AfkTracker>();
         private readonly Dictionary<string, AutokickCacheEntry> _autokickCache = new Dictionary<string, AutokickCacheEntry>();
         private readonly Dictionary<string, PolicyPending> _policyPending = new Dictionary<string, PolicyPending>();
-        // Connection can be between JoinedGame and Spawn, no list yet. Finish kick in OnPlayerConnected.
+        // still connecting, kicked in OnPlayerConnected
         private readonly Dictionary<ulong, string> _pendingKick = new Dictionary<ulong, string>();
         private bool _policyInFlight;
         private int _policyFailures;
 
+        private string _instanceId;
         private string _cachedDisplayIp;
         private bool _publicIpLookupStarted;
 
         private readonly ContentIndex _content = new ContentIndex();
-        private readonly Dictionary<int, bool> _cassetteItemIds = new Dictionary<int, bool>();
         private ContentFingerprintStore _fingerprints;
         private bool _fingerprintsDirty;
         private int _fingerprintScopeFrame = -1;
@@ -238,17 +262,37 @@ namespace Oxide.Plugins
             LoadIdentity();
             LoadMutes();
             LoadProcessedTasks();
-            EnsureStores();
             RegisterCommands();
+            RefreshHooks();
         }
 
-        private void EnsureStores()
+        private static readonly string[] LinkedHooks = { nameof(OnEntitySpawned), nameof(OnEntityKill), nameof(OnEntityBuilt) };
+        private static readonly string[] MuteHooks = { nameof(OnPlayerVoice), nameof(OnPlayerChat), nameof(OnUserChat) };
+        private static readonly string[] ChatHooks = { nameof(OnClientCommand) };
+
+        // all hooks are subscribed by default
+        private bool _linkedHooksOn = true;
+        private bool _muteHooksOn = true;
+        private bool _chatHooksOn = true;
+
+        private void RefreshHooks()
         {
-            if (_mutes == null) _mutes = new MuteStore();
-            if (_mutes.ActiveMutes == null) _mutes.ActiveMutes = new Dictionary<string, MuteInfo>();
-            if (_tasks == null) _tasks = new ProcessedTaskStore();
-            if (_tasks.Processed == null) _tasks.Processed = new Dictionary<string, ProcessedTask>();
-            if (_tasks.PendingAck == null) _tasks.PendingAck = new Dictionary<string, TaskResult>();
+            bool linked = IsLinked && RCoreEngine.Current != null;
+            bool muted = _mutes?.ActiveMutes != null && _mutes.ActiveMutes.Count > 0;
+            SwitchHooks(LinkedHooks, linked, ref _linkedHooksOn);
+            SwitchHooks(MuteHooks, muted, ref _muteHooksOn);
+            SwitchHooks(ChatHooks, linked || muted, ref _chatHooksOn);
+        }
+
+        private void SwitchHooks(string[] hooks, bool on, ref bool current)
+        {
+            if (on == current) return;
+            current = on;
+            foreach (var hook in hooks)
+            {
+                if (on) Subscribe(hook);
+                else Unsubscribe(hook);
+            }
         }
 
         private T TryLoad<T>(string file, string label) where T : class, new()
@@ -278,7 +322,6 @@ namespace Oxide.Plugins
 
         private void OnServerInitialized()
         {
-            RegisterCommands();
             SweepExpiredMutes();
             BeginPublicIpLookup();
 
@@ -295,7 +338,7 @@ namespace Oxide.Plugins
         {
             if (_engine != null)
             {
-                // Destroy waits a frame unload needs workers gone now
+                // Destroy() waits a frame
                 UnityEngine.Object.DestroyImmediate(_engine.gameObject);
                 _engine = null;
             }
@@ -310,17 +353,16 @@ namespace Oxide.Plugins
             _pendingKick.Clear();
             _policyInFlight = false;
             _policyFailures = 0;
+            WarnedAt.Clear();
             Instance = null;
         }
 
         private void RegisterCommands()
         {
-            if (_commandsRegistered) return;
             cmd.AddConsoleCommand("rcore.pair", this, nameof(CmdPair));
             cmd.AddConsoleCommand("global.rcore.pair", this, nameof(CmdPair));
             cmd.AddConsoleCommand("rcore.unpair", this, nameof(CmdUnpair));
             cmd.AddConsoleCommand("global.rcore.unpair", this, nameof(CmdUnpair));
-            _commandsRegistered = true;
         }
 
         private void LoadIdentity()
@@ -356,6 +398,7 @@ namespace Oxide.Plugins
         {
             if (_mutes?.ActiveMutes == null) return;
             TrySave(MuteFileName, _mutes, "mutes");
+            RefreshHooks();
         }
 
         private void ReconcileMutes(List<MuteSyncDto> snapshot)
@@ -363,9 +406,8 @@ namespace Oxide.Plugins
             if (snapshot == null || _mutes?.ActiveMutes == null) return;
 
             var desired = new Dictionary<string, MuteInfo>(StringComparer.Ordinal);
-            for (int i = 0; i < snapshot.Count; i++)
+            foreach (var row in snapshot)
             {
-                var row = snapshot[i];
                 if (row == null || string.IsNullOrEmpty(row.SteamId)) continue;
                 if (!IsRealSteamId(row.SteamId)) continue;
 
@@ -374,17 +416,16 @@ namespace Oxide.Plugins
 
                 desired[row.SteamId] = new MuteInfo
                 {
-                    Reason = string.IsNullOrEmpty(row.Reason) ? "Violation" : row.Reason,
+                    Reason = string.IsNullOrEmpty(row.Reason) ? Message("Mute.DefaultReason", null) : row.Reason,
                     ExpiresAt = row.ExpiresAt,
                     ExpiresAtParsed = expiry
                 };
             }
 
-            // Flags are set directly: BetterChat shadows the mute/unmute commands.
+            // BetterChat replaces the mute commands
             var online = new Dictionary<string, BasePlayer>(BasePlayer.activePlayerList.Count, StringComparer.Ordinal);
-            for (int i = 0; i < BasePlayer.activePlayerList.Count; i++)
+            foreach (var p in BasePlayer.activePlayerList)
             {
-                var p = BasePlayer.activePlayerList[i];
                 if (p != null && p.IsConnected) online[p.UserIDString] = p;
             }
 
@@ -394,12 +435,12 @@ namespace Oxide.Plugins
             {
                 if (!desired.ContainsKey(key)) toClear.Add(key);
             }
-            for (int i = 0; i < toClear.Count; i++)
+            foreach (var steamId in toClear)
             {
-                _mutes.ActiveMutes.Remove(toClear[i]);
+                _mutes.ActiveMutes.Remove(steamId);
                 changed = true;
                 BasePlayer player;
-                if (online.TryGetValue(toClear[i], out player))
+                if (online.TryGetValue(steamId, out player))
                     player.SetPlayerFlag(BasePlayer.PlayerFlags.ChatMute, false);
             }
 
@@ -424,18 +465,21 @@ namespace Oxide.Plugins
             if (changed) SaveMutes();
         }
 
-        // FindByID sometimes misses connected players
         private static BasePlayer FindConnectedPlayer(string steamId)
         {
             if (!ulong.TryParse(steamId, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong uid))
                 return null;
+            return FindConnectedPlayer(uid);
+        }
 
+        // FindByID sometimes misses connected players
+        private static BasePlayer FindConnectedPlayer(ulong uid)
+        {
             var player = BasePlayer.FindByID(uid);
             if (player != null && player.IsConnected) return player;
 
-            for (int i = 0; i < BasePlayer.activePlayerList.Count; i++)
+            foreach (var p in BasePlayer.activePlayerList)
             {
-                var p = BasePlayer.activePlayerList[i];
                 if (p != null && p.userID == uid && p.IsConnected) return p;
             }
             return null;
@@ -454,8 +498,9 @@ namespace Oxide.Plugins
         private static bool IsOperator(ConsoleSystem.Arg arg) =>
             arg?.Connection == null || arg.Connection.authLevel >= MinAuthLevelForCommands;
 
-        private void Reply(ConsoleSystem.Arg arg, string message)
+        private void Reply(ConsoleSystem.Arg arg, string key)
         {
+            string message = MessageFor(key, arg?.Connection?.userid.ToString());
             if (arg?.Connection != null) arg.ReplyWith(message);
             else Puts(message);
         }
@@ -464,7 +509,7 @@ namespace Oxide.Plugins
         {
             if (arg == null) return false;
             if (IsOperator(arg)) return true;
-            arg.ReplyWith("You do not have permission to use this command.");
+            Reply(arg, "Command.NoPermission");
             return false;
         }
 
@@ -474,25 +519,25 @@ namespace Oxide.Plugins
 
             if (arg.Args == null || arg.Args.Length < 1)
             {
-                Reply(arg, "Usage: rcore.pair <CODE>");
+                Reply(arg, "Command.PairUsage");
                 return;
             }
 
             var link = _engine?.Link;
             if (link == null)
             {
-                Reply(arg, "RCore is still starting. Try again shortly.");
+                Reply(arg, "Command.Starting");
                 return;
             }
 
             var code = arg.GetString(0, string.Empty).Trim();
             if (code.Length == 0)
             {
-                Reply(arg, "Usage: rcore.pair <CODE>");
+                Reply(arg, "Command.PairUsage");
                 return;
             }
 
-            Reply(arg, "Pairing started. Check the server console.");
+            Reply(arg, "Command.PairStarted");
             link.Pair(code);
         }
 
@@ -502,19 +547,19 @@ namespace Oxide.Plugins
 
             if (!IsLinked)
             {
-                Reply(arg, "This server is not connected to RustCore.");
+                Reply(arg, "Command.NotLinked");
                 return;
             }
 
             var link = _engine?.Link;
             if (link == null)
             {
-                Reply(arg, "RCore is still starting. Try again shortly.");
+                Reply(arg, "Command.Starting");
                 return;
             }
 
             link.UnlinkByOperator();
-            Reply(arg, "This server is no longer connected to RustCore. Run rcore.pair <CODE> to connect it again.");
+            Reply(arg, "Command.Unlinked");
         }
 
         #endregion
@@ -543,13 +588,14 @@ namespace Oxide.Plugins
             private GameObject _session;
             private SpoolStore _spool = new SpoolStore();
             private bool _spoolDirty;
+            private int _spoolWrites;
+            private bool _draining;
             private readonly HashSet<string>[] _spoolIds = new HashSet<string>[SpoolKindCount];
 
             private void Awake()
             {
                 Current = this;
                 LoadSpool();
-                if (Instance != null) StartCoroutine(Instance._content.Seed());
 
                 Http = gameObject.AddComponent<HttpPump>();
                 Link = gameObject.AddComponent<LinkWorker>();
@@ -571,7 +617,7 @@ namespace Oxide.Plugins
             private void TickSpool()
             {
                 RecoverSpool();
-                WriteSpool();
+                if (_spoolDirty) ScheduleSpoolWrite();
                 Instance?.SaveFingerprintsIfDirty();
             }
 
@@ -593,6 +639,13 @@ namespace Oxide.Plugins
             private void OpenSession()
             {
                 if (_session != null) return;
+
+                // subscribe before indexing existing entities
+                if (Instance != null)
+                {
+                    Instance.RefreshHooks();
+                    StartCoroutine(Instance._content.Seed());
+                }
 
                 _session = new GameObject("RCore.Session");
                 _session.transform.SetParent(transform, false);
@@ -706,9 +759,9 @@ namespace Oxide.Plugins
 
             private static void AddSpoolIds(HashSet<string> ids, List<JToken> bucket)
             {
-                for (int i = 0; i < bucket.Count; i++)
+                foreach (var token in bucket)
                 {
-                    string id = SpoolEventId(bucket[i]);
+                    string id = SpoolEventId(token);
                     if (id != null) ids.Add(id);
                 }
             }
@@ -730,7 +783,7 @@ namespace Oxide.Plugins
                 var inFlight = InFlightBucket(kind);
 
                 if (inFlight.Count > 0)
-                    return DeserializeSpool<T>(kind, inFlight);
+                    return _draining ? new List<T>() : DeserializeSpool<T>(kind, inFlight);
 
                 int count = Math.Min(pending.Count, max);
                 if (count <= 0) return new List<T>();
@@ -752,6 +805,8 @@ namespace Oxide.Plugins
                 ForgetSpoolIds(kind, inFlight, n);
                 inFlight.RemoveRange(0, n);
                 ScheduleSpoolWrite();
+
+                if (Bucket(kind).Count > 0 && !IsInvoking(nameof(DrainSpool))) Invoke(nameof(DrainSpool), SpoolRecoverDelay);
             }
 
             public void ReturnClaimed(SpoolKind kind)
@@ -768,10 +823,32 @@ namespace Oxide.Plugins
             private void ScheduleSpoolWrite()
             {
                 _spoolDirty = true;
-                if (!IsInvoking(nameof(FlushSpool))) Invoke(nameof(FlushSpool), SpoolWriteDelay);
+                if (!IsInvoking(nameof(FlushSpool))) Invoke(nameof(FlushSpool), SpoolDelay());
             }
 
-            private void FlushSpool() => WriteSpool();
+            private float SpoolDelay() => Mathf.Min(SpoolWriteInterval, SpoolWriteDelay + _spool.Count / 50f);
+
+            private void FlushSpool()
+            {
+                if (_spool.Count <= MaxInlineSpoolItems) WriteSpool();
+                else if (_spoolDirty) StartCoroutine(WriteLargeSpool());
+            }
+
+            private IEnumerator WriteLargeSpool()
+            {
+                var copy = _spool.Copy();
+                int writes = ++_spoolWrites;
+                _spoolDirty = false;
+
+                return InBackground(() => JsonConvert.SerializeObject(copy, Formatting.None), json =>
+                {
+                    // a newer write already finished
+                    if (writes != _spoolWrites) return;
+
+                    if (json == null || Instance == null || !Instance.TrySave(SpoolFileName, new JRaw(json), "spool"))
+                        _spoolDirty = true;
+                });
+            }
 
             private List<T> DeserializeSpool<T>(SpoolKind kind, List<JToken> source)
             {
@@ -817,6 +894,19 @@ namespace Oxide.Plugins
                 return id != null && id.Type == JTokenType.String ? (string)id : null;
             }
 
+            private void DrainSpool()
+            {
+                _draining = true;
+                try
+                {
+                    RecoverSpool();
+                }
+                finally
+                {
+                    _draining = false;
+                }
+            }
+
             public void RecoverSpool()
             {
                 if (Chat != null && Chat.WantsSpool)
@@ -846,6 +936,7 @@ namespace Oxide.Plugins
             public void WriteSpool(bool force = false)
             {
                 if (!force && !_spoolDirty) return;
+                _spoolWrites++;
                 if (Instance != null && Instance.TrySave(SpoolFileName, _spool, "spool"))
                     _spoolDirty = false;
             }
@@ -855,24 +946,57 @@ namespace Oxide.Plugins
                 _spool = Instance != null
                     ? Instance.TryLoad<SpoolStore>(SpoolFileName, "spool")
                     : new SpoolStore();
+                _spool.RestoreDateStrings();
                 if (_spool.ReclaimInFlight())
                 {
                     _spoolDirty = true;
                     WriteSpool(true);
                 }
-                else _spool.Normalize();
             }
 
             private List<JToken> Bucket(SpoolKind kind) => _spool.Pending[(int)kind];
             private List<JToken> InFlightBucket(SpoolKind kind) => _spool.InFlight[(int)kind];
         }
 
+        private class BackgroundJob
+        {
+            public string Result;
+            public string Error;
+            public volatile bool Done;
+        }
+
+        private static volatile bool _backgroundBusy;
+
+        // work runs on a pool thread: no Unity or game calls there
+        private static IEnumerator InBackground(Func<string> work, Action<string> next)
+        {
+            while (_backgroundBusy) yield return null;
+
+            _backgroundBusy = true;
+            var job = new BackgroundJob();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { job.Result = work(); }
+                catch (Exception ex) { job.Error = ex.Message; }
+                finally
+                {
+                    job.Done = true;
+                    _backgroundBusy = false;
+                }
+            });
+            while (!job.Done) yield return null;
+            if (job.Error != null) WarnThrottled("background", job.Error);
+            next(job.Result);
+        }
+
         private abstract class RCoreWorker : MonoBehaviour
         {
             private static readonly float[] BackoffSteps = { 15f, 30f, 60f, 120f };
+            private static readonly float[] FastBackoffSteps = { 2f, 5f, 15f, 30f, 60f, 120f };
 
             private int _inFlight;
             private float _inFlightSince = -1f;
+            private bool _preparing;
             private int _sendGeneration;
             private Action _watchdogFail;
             private int _failures;
@@ -881,13 +1005,15 @@ namespace Oxide.Plugins
             protected abstract float Interval { get; }
             protected abstract void Tick();
 
+            protected virtual bool FastRetry => false;
+
             protected RCoreEngine Engine => RCoreEngine.Current;
 
             public bool Ready
             {
                 get
                 {
-                    if (Instance == null || Engine == null) return false;
+                    if (Instance == null || Engine == null || _preparing) return false;
 
                     float now = UnityEngine.Time.realtimeSinceStartup;
 
@@ -927,7 +1053,8 @@ namespace Oxide.Plugins
 
             protected void Send<T>(string path, object payload, Action<T> onSuccess,
                                    Action<int, string> onError = null,
-                                   RequestMethod method = RequestMethod.POST) where T : class
+                                   RequestMethod method = RequestMethod.POST,
+                                   int timeoutSeconds = 0) where T : class
             {
                 var plugin = Instance;
                 if (plugin == null) return;
@@ -941,11 +1068,38 @@ namespace Oxide.Plugins
                     }
                     catch (JsonException ex)
                     {
-                        WarnThrottled("send", $"{path}: payload not serializable: {ex.Message}");
+                        WarnThrottled("send", $"{path}: could not prepare data: {ex.Message}");
                         onError?.Invoke(0, null);
                         return;
                     }
                 }
+
+                SendBody(path, body, onSuccess, onError, method, timeoutSeconds);
+            }
+
+            protected void SendLarge<T>(string path, object payload, Action<T> onSuccess, Action<int, string> onError) where T : class
+            {
+                _preparing = true;
+                StartCoroutine(InBackground(() => JsonConvert.SerializeObject(payload, Formatting.None), body =>
+                {
+                    _preparing = false;
+                    if (body != null)
+                    {
+                        SendBody(path, body, onSuccess, onError);
+                        return;
+                    }
+
+                    onError?.Invoke(0, null);
+                }));
+            }
+
+            protected void SendBody<T>(string path, string body, Action<T> onSuccess,
+                                       Action<int, string> onError = null,
+                                       RequestMethod method = RequestMethod.POST,
+                                       int timeoutSeconds = 0) where T : class
+            {
+                var plugin = Instance;
+                if (plugin == null) return;
 
                 if (_inFlight == 0) _inFlightSince = UnityEngine.Time.realtimeSinceStartup;
                 _inFlight++;
@@ -954,7 +1108,7 @@ namespace Oxide.Plugins
                 int sendGen = ++_sendGeneration;
                 _watchdogFail = () =>
                 {
-                    NoteFailure();
+                    NoteFailure(0);
                     onError?.Invoke(0, null);
                 };
 
@@ -998,17 +1152,21 @@ namespace Oxide.Plugins
                         return;
                     }
 
-                    NoteFailure();
+                    NoteFailure(code);
                     onError?.Invoke(code, response);
-                });
+                }, timeoutSeconds: timeoutSeconds);
             }
 
-            private void NoteFailure()
+            private void NoteFailure(int code)
             {
                 _failures++;
-                float delay = BackoffSteps[Mathf.Min(_failures - 1, BackoffSteps.Length - 1)];
+                bool fast = FastRetry && (code == 0 || code >= 500);
+                float[] steps = fast ? FastBackoffSteps : BackoffSteps;
+                float delay = steps[Mathf.Min(_failures - 1, steps.Length - 1)];
                 delay *= UnityEngine.Random.Range(0.75f, 1.25f);
                 _backoffUntil = UnityEngine.Time.realtimeSinceStartup + delay;
+
+                if (fast) Invoke(nameof(Tick), delay + 0.1f);
             }
         }
 
@@ -1022,6 +1180,7 @@ namespace Oxide.Plugins
             protected abstract SpoolKind Kind { get; }
 
             protected virtual int BatchSize => MaxBatchItems;
+            protected virtual bool LargeItems => false;
             protected virtual object BuildPayload(List<TItem> items) => new BatchPayload<TItem> { Items = items };
 
             public bool WantsSpool => Ready && Buffer.Count < BatchSize;
@@ -1058,25 +1217,27 @@ namespace Oxide.Plugins
                 var batch = Buffer.Take(BatchSize);
                 _inFlightBatch = batch;
 
-                Send<JObject>(Path, BuildPayload(batch),
-                    _ =>
-                    {
-                        int sent = _inFlightBatch?.Count ?? 0;
-                        _inFlightBatch = null;
-                        _retries = 0;
-                        Engine?.CommitSpool(Kind, sent);
-                    },
-                    (code, response) =>
-                    {
-                        _inFlightBatch = null;
-                        Buffer.Requeue(batch);
+                Action<JObject> onSuccess = _ =>
+                {
+                    int sent = _inFlightBatch?.Count ?? 0;
+                    _inFlightBatch = null;
+                    _retries = 0;
+                    Engine?.CommitSpool(Kind, sent);
+                };
+                Action<int, string> onError = (code, response) =>
+                {
+                    _inFlightBatch = null;
+                    Buffer.Requeue(batch);
 
-                        if (++_retries < MaxSendRetries) return;
-                        _retries = 0;
+                    if (++_retries < MaxSendRetries) return;
+                    _retries = 0;
 
-                        Engine?.ReturnClaimed(Kind);
-                        Engine?.SpoolItems(Kind, Buffer.Take(BatchSize));
-                    });
+                    Engine?.ReturnClaimed(Kind);
+                    Engine?.SpoolItems(Kind, Buffer.Take(BatchSize));
+                };
+
+                if (LargeItems) SendLarge(Path, BuildPayload(batch), onSuccess, onError);
+                else Send(Path, BuildPayload(batch), onSuccess, onError);
             }
 
             protected override void Drain()
@@ -1099,6 +1260,7 @@ namespace Oxide.Plugins
 
             private int _fatalStreak;
             private bool _pairPending;
+            private float _duplicateNoticeAt;
 
             protected override float Interval => LinkVerifyInterval;
 
@@ -1209,6 +1371,12 @@ namespace Oxide.Plugins
                     return;
                 }
 
+                if (code == 409)
+                {
+                    NoteDuplicate(body);
+                    return;
+                }
+
                 if (code != 401 && code != 404) return;
                 if (!IsRevocation(body)) return;
 
@@ -1216,6 +1384,20 @@ namespace Oxide.Plugins
                 if (_fatalStreak < UnlinkThreshold) return;
 
                 Unlink($"RustCore revoked the link ({code}).", true);
+            }
+
+            // the server stays linked, RustCore accepts it again once the copy is stopped
+            private void NoteDuplicate(string body)
+            {
+                float now = UnityEngine.Time.realtimeSinceStartup;
+                if (now < _duplicateNoticeAt) return;
+
+                string code, ignoredMessage;
+                if (!TryReadErrorCode(body, out code, out ignoredMessage) || code != CodeDuplicateServer) return;
+
+                _duplicateNoticeAt = now + DuplicateNoticeInterval;
+                Instance.PrintWarning("Another running server uses this server's RustCore key, so RustCore is not accepting data from this one. "
+                                      + "If this server is a copy, run rcore.unpair, then rcore.pair <CODE> with a new code from rustcore.co.");
             }
 
             private static bool IsRevocation(string body)
@@ -1260,9 +1442,11 @@ namespace Oxide.Plugins
                 Instance.SaveIdentity();
 
                 _fatalStreak = 0;
-                // unlink only, reload keeps groups
+                // a plugin reload keeps the groups
                 Engine?.Runtime?.ResetForUnlink();
                 OnUnlinked?.Invoke();
+                Instance.RefreshHooks();
+                Instance._content.Reset();
                 Interface.CallHook("RCore_OnUnlinked", reason);
             }
         }
@@ -1280,6 +1464,7 @@ namespace Oxide.Plugins
             private bool _forceFullSync = true;
 
             protected override float Interval => IdleHeartbeatSeconds;
+            protected override bool FastRetry => true;
 
             private EventBuffer<AlertDto> Alerts =>
                 _alerts ?? (_alerts = new EventBuffer<AlertDto>("alerts",
@@ -1424,7 +1609,7 @@ namespace Oxide.Plugins
                             Engine?.Map?.RequestDeliver();
                         // missing = keep what we have
                         if (response?.Manifest != null)
-                            Engine?.Runtime?.ApplyFromBackend(response.Manifest, response.ManifestVersion);
+                            Engine?.Runtime?.ApplyManifest(response.Manifest, response.ManifestVersion);
                         if (response?.Groups != null)
                             Engine?.Runtime?.ReconcileGroups(response.Groups);
                     },
@@ -1481,6 +1666,8 @@ namespace Oxide.Plugins
             protected override string Path => KillsPath;
             protected override SpoolKind Kind => SpoolKind.Deaths;
 
+            protected override bool LargeItems => true;
+
             protected override void Tick()
             {
                 Instance?.PruneWoundRecords();
@@ -1490,35 +1677,58 @@ namespace Oxide.Plugins
 
         private class PositionsWorker : RCoreWorker
         {
+            // hand-written JSON, sent every 4 seconds
+            private readonly StringBuilder _json = new StringBuilder(4096);
+
             protected override float Interval => MapPositionsInterval;
 
             protected override void Tick()
             {
                 if (!Ready || Instance == null || !Instance.IsLinked) return;
 
-                var players = new List<object>(BasePlayer.activePlayerList.Count);
+                _json.Length = 0;
+                _json.Append("{\"serverId\":").Append(JsonConvert.ToString(Instance._identity.ServerId))
+                    .Append(",\"timestamp\":\"").Append(UtcNow()).Append("\",\"players\":[");
+
+                bool first = true;
                 foreach (var player in BasePlayer.activePlayerList)
                 {
                     if (player == null || !player.IsConnected) continue;
                     var pos = player.transform.position;
                     var eyes = player.eyes;
                     float yaw = eyes != null ? eyes.rotation.eulerAngles.y : player.transform.eulerAngles.y;
-                    players.Add(new
-                    {
-                        steamId = player.UserIDString,
-                        x = pos.x,
-                        y = pos.y,
-                        z = pos.z,
-                        yaw
-                    });
+
+                    _json.Append(first ? "{\"steamId\":\"" : ",{\"steamId\":\"").Append(player.UserIDString).Append("\",\"x\":");
+                    AppendHundredths(pos.x);
+                    _json.Append(",\"y\":");
+                    AppendHundredths(pos.y);
+                    _json.Append(",\"z\":");
+                    AppendHundredths(pos.z);
+                    _json.Append(",\"yaw\":");
+                    AppendHundredths(yaw);
+                    _json.Append('}');
+                    first = false;
                 }
 
-                Send<object>(PositionsPath, new
+                SendBody<object>(PositionsPath, _json.Append("]}").ToString(), null);
+            }
+
+            private void AppendHundredths(float value)
+            {
+                int scaled = float.IsNaN(value) ? 0 : Mathf.RoundToInt(Mathf.Clamp(value, -1000000f, 1000000f) * 100f);
+                if (scaled < 0)
                 {
-                    serverId = Instance._identity.ServerId,
-                    timestamp = UtcNow(),
-                    players
-                }, _ => { });
+                    _json.Append('-');
+                    scaled = -scaled;
+                }
+
+                int divisor = 100;
+                while (scaled / divisor >= 10) divisor *= 10;
+                for (; divisor > 0; divisor /= 10)
+                {
+                    if (divisor == 10) _json.Append('.');
+                    _json.Append((char)('0' + scaled / divisor % 10));
+                }
             }
         }
 
@@ -1545,22 +1755,12 @@ namespace Oxide.Plugins
                 if (!Ready || Instance == null || !Instance.IsLinked) return;
                 if (_inFlight) return;
 
-                string identity = BuildIdentityKey();
+                string identity = WipeIdentityKey();
                 if (!_force && string.Equals(_deliveredIdentity, identity, StringComparison.Ordinal))
                     return;
 
                 _force = false;
                 DeliverMap(identity);
-            }
-
-            private static string BuildIdentityKey()
-            {
-                string save = SaveCreatedTimeKey();
-                return string.Join("|",
-                    ConVar.Server.level ?? "",
-                    ConVar.Server.seed.ToString(CultureInfo.InvariantCulture),
-                    ConVar.Server.worldsize.ToString(CultureInfo.InvariantCulture),
-                    save);
             }
 
             private static string TryOfficialMapUrl()
@@ -1589,8 +1789,8 @@ namespace Oxide.Plugins
 
             private IEnumerator FetchOfficialThenUpload(string identity, string url)
             {
-                byte[] bytes = null;
-                string contentType = null;
+                byte[] bytes;
+                string contentType;
                 using (var req = UnityWebRequest.Get(url))
                 {
                     req.timeout = Mathf.Max(1, (int)MapRequestTimeoutSeconds);
@@ -1610,13 +1810,6 @@ namespace Oxide.Plugins
 
                     bytes = req.downloadHandler.data;
                     contentType = req.GetResponseHeader("Content-Type");
-                }
-
-                if (bytes == null || bytes.Length == 0)
-                {
-                    _inFlight = false;
-                    DeliverRenderedFallback(identity);
-                    yield break;
                 }
 
                 BeginUpload(identity, bytes, contentType);
@@ -1673,11 +1866,14 @@ namespace Oxide.Plugins
 
                 _padFraction = PadFractionForWidth(_imageWidth);
 
-                string hash = Sha256Hex(bytes);
                 string uploadId = Guid.NewGuid().ToString("N");
                 int chunkCount = Math.Max(1, (bytes.Length + MapChunkBytes - 1) / MapChunkBytes);
                 _inFlight = true;
-                UploadChunk(identity, uploadId, hash, bytes, 0, chunkCount);
+                StartCoroutine(InBackground(() => Sha256Hex(bytes), hash =>
+                {
+                    if (hash == null || Instance == null) _inFlight = false;
+                    else UploadChunk(identity, uploadId, hash, bytes, 0, chunkCount);
+                }));
             }
 
             private static string NormalizeImageContentType(string header, byte[] bytes)
@@ -1689,9 +1885,7 @@ namespace Oxide.Plugins
                         return ct == "image/jpg" ? "image/jpeg" : ct;
                 }
 
-                if (bytes != null && bytes.Length >= 8
-                    && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
-                    return "image/png";
+                if (IsPng(bytes)) return "image/png";
                 if (bytes != null && bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
                     return "image/jpeg";
                 if (bytes != null && bytes.Length >= 12
@@ -1707,14 +1901,14 @@ namespace Oxide.Plugins
                 height = 0;
                 if (bytes == null || bytes.Length < 24) return false;
 
-                if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                if (IsPng(bytes))
                 {
                     width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
                     height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
                     return width > 0 && height > 0;
                 }
 
-                // JPEG: scan SOF0/SOF2 for height/width.
+                // JPEG SOF markers
                 if (bytes[0] == 0xFF && bytes[1] == 0xD8)
                 {
                     int i = 2;
@@ -1770,12 +1964,15 @@ namespace Oxide.Plugins
                     return;
                 }
 
-                pump.Enqueue(
-                    Instance.BuildUrl(MapPath),
-                    UnityWebRequest.kHttpVerbPOST,
-                    headers,
-                    null,
-                    (code, body) =>
+                pump.Enqueue(new HttpJob
+                {
+                    Url = BuildUrl(MapPath),
+                    Method = UnityWebRequest.kHttpVerbPOST,
+                    Headers = headers,
+                    BinaryBody = slice,
+                    Lane = HttpLane.Bulk,
+                    TimeoutSeconds = (int)MapRequestTimeoutSeconds,
+                    OnComplete = (code, body) =>
                     {
                         if (code < 200 || code >= 300)
                         {
@@ -1789,10 +1986,8 @@ namespace Oxide.Plugins
                         }
                         _inFlight = false;
                         _deliveredIdentity = identity;
-                    },
-                    HttpLane.Bulk,
-                    slice,
-                    (int)MapRequestTimeoutSeconds);
+                    }
+                });
             }
         }
 
@@ -1808,14 +2003,13 @@ namespace Oxide.Plugins
         private class ContentIndex
         {
             private const int SeedBatch = 20000;
-            private static readonly Dictionary<uint, bool> CassettePrefabs = new Dictionary<uint, bool>();
-
             public readonly HashSet<BaseEntity> Paintables = new HashSet<BaseEntity>(EntityReferenceComparer.Shared);
             public readonly HashSet<BaseEntity> Sculptures = new HashSet<BaseEntity>(EntityReferenceComparer.Shared);
             public readonly HashSet<BaseEntity> Named = new HashSet<BaseEntity>(EntityReferenceComparer.Shared);
             public readonly HashSet<BaseEntity> Cassettes = new HashSet<BaseEntity>(EntityReferenceComparer.Shared);
 
             private bool _seeding;
+            private int _seedRun;
 
             public bool Ready { get; private set; }
 
@@ -1830,22 +2024,8 @@ namespace Oxide.Plugins
                     || entity is ISignage)
                     return ContentKind.Paintable;
                 if (entity is VendingMachine || entity is SleepingBag) return ContentKind.Named;
-                if (IsCassette(entity)) return ContentKind.Cassette;
+                if (entity is Cassette) return ContentKind.Cassette;
                 return ContentKind.None;
-            }
-
-            // Cached per prefab, so the hot spawn hook never builds strings.
-            public static bool IsCassette(BaseEntity entity)
-            {
-                if (entity == null) return false;
-                uint prefabId = entity.prefabID;
-                bool result;
-                if (prefabId != 0 && CassettePrefabs.TryGetValue(prefabId, out result)) return result;
-
-                result = entity.GetType().Name.IndexOf("Cassette", StringComparison.OrdinalIgnoreCase) >= 0
-                         || (entity.ShortPrefabName ?? "").IndexOf("cassette", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (prefabId != 0) CassettePrefabs[prefabId] = result;
-                return result;
             }
 
             public void Add(BaseNetworkable networkable)
@@ -1881,7 +2061,7 @@ namespace Oxide.Plugins
                 if (Named.Remove(entity)) return ContentKind.Named;
                 if (Cassettes.Remove(entity)) return ContentKind.Cassette;
 
-                // Before the seed pass finishes an entity may not be indexed yet.
+                // not indexed yet
                 return Ready ? ContentKind.None : Classify(entity);
             }
 
@@ -1889,6 +2069,7 @@ namespace Oxide.Plugins
             {
                 if (_seeding || Ready) yield break;
                 _seeding = true;
+                int run = ++_seedRun;
 
                 var snapshot = new List<BaseNetworkable>(BaseNetworkable.serverEntities.Count);
                 foreach (var networkable in BaseNetworkable.serverEntities) snapshot.Add(networkable);
@@ -1896,14 +2077,26 @@ namespace Oxide.Plugins
                 for (int i = 0; i < snapshot.Count; i++)
                 {
                     Add(snapshot[i]);
-                    if ((i + 1) % SeedBatch == 0) yield return null;
+                    if ((i + 1) % SeedBatch != 0) continue;
+                    yield return null;
+                    if (run != _seedRun) yield break;
                 }
 
                 _seeding = false;
                 Ready = true;
             }
 
-            // Live members of set; prunes entities destroyed without a kill hook.
+            public void Reset()
+            {
+                _seedRun++;
+                _seeding = false;
+                Ready = false;
+                Paintables.Clear();
+                Sculptures.Clear();
+                Named.Clear();
+                Cassettes.Clear();
+            }
+
             public List<BaseEntity> Live(HashSet<BaseEntity> set)
             {
                 var live = new List<BaseEntity>(set.Count);
@@ -1921,10 +2114,10 @@ namespace Oxide.Plugins
 
                 if (dead != null)
                 {
-                    for (int i = 0; i < dead.Count; i++)
+                    foreach (var entity in dead)
                     {
-                        set.Remove(dead[i]);
-                        if (set == Paintables) Sculptures.Remove(dead[i]);
+                        set.Remove(entity);
+                        if (set == Paintables) Sculptures.Remove(entity);
                     }
                 }
                 return live;
@@ -1933,12 +2126,11 @@ namespace Oxide.Plugins
             public static List<string> NetIds(List<BaseEntity> entities)
             {
                 var ids = new List<string>(entities.Count);
-                for (int i = 0; i < entities.Count; i++) ids.Add(NetIdOf(entities[i]));
+                foreach (var entity in entities) ids.Add(NetIdOf(entity));
                 return ids;
             }
         }
 
-        // Last value uploaded per content key, per server and wipe, so a restart does not re-upload everything.
         private class ContentFingerprintStore
         {
             public string Scope;
@@ -1999,256 +2191,6 @@ namespace Oxide.Plugins
             if (TrySave(FingerprintFileName, _fingerprints, "content fingerprints")) _fingerprintsDirty = false;
         }
 
-        // Private members renamed between Rust builds are read by reflection; a cached null means the member is missing.
-        private static class Members
-        {
-            private const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            private const BindingFlags DeclaredFlags = Flags | BindingFlags.DeclaredOnly;
-
-            private static readonly string[] CassetteAudioNames = { "audioId", "AudioId", "_audioId", "oggId", "OggId" };
-            private static readonly string[] CassetteLengthNames = { "MaxCassetteLength", "maxCassetteLength" };
-            private static readonly string[] SculptureResetNames = { "ResetToDefault", "ResetSculpture", "ClearSculpture", "LoadDefault", "Reset" };
-            private static readonly string[] PaintedImageNames = { "_currentImageCrc", "currentImageCrc", "imageCrc", "_imageCrc" };
-
-            private static readonly Dictionary<Type, MemberInfo> SculptureCrcMembers = new Dictionary<Type, MemberInfo>();
-            private static readonly Dictionary<Type, MemberInfo> CassetteAudioMembers = new Dictionary<Type, MemberInfo>();
-            private static readonly Dictionary<Type, MemberInfo> CassetteLengthMembers = new Dictionary<Type, MemberInfo>();
-            private static readonly Dictionary<Type, MethodInfo> SculptureResetMethods = new Dictionary<Type, MethodInfo>();
-
-            private static bool _pumpkinResolved;
-            private static FieldInfo _pumpkinTextureIds;
-            private static bool _photoResolved;
-            private static FieldInfo _photoOverlayCrc;
-            private static bool _paintedResolved;
-            private static MemberInfo _paintedImageCrc;
-            private static MethodInfo _paintedClearContent;
-
-            public static uint SculptureCrcOf(BaseEntity entity) =>
-                ReadUInt(entity, Cached(SculptureCrcMembers, entity.GetType(), FindCrcMember));
-
-            public static uint CassetteAudioIdOf(BaseEntity entity) =>
-                ReadUInt(entity, Cached(CassetteAudioMembers, entity.GetType(), t => FindNamed(t, CassetteAudioNames, IsIdType)));
-
-            public static void ClearCassetteAudioId(BaseEntity entity) =>
-                WriteZero(entity, Cached(CassetteAudioMembers, entity.GetType(), t => FindNamed(t, CassetteAudioNames, IsIdType)));
-
-            public static float CassetteLengthOf(BaseEntity entity)
-            {
-                var member = Cached(CassetteLengthMembers, entity.GetType(),
-                    t => FindNamed(t, CassetteLengthNames, ft => ft == typeof(float)));
-                object value = Read(entity, member);
-                return value is float f ? f : 0f;
-            }
-
-            public static uint[] PumpkinTextureIds(CarvablePumpkin pumpkin)
-            {
-                if (!_pumpkinResolved)
-                {
-                    _pumpkinResolved = true;
-                    var field = typeof(CarvablePumpkin).GetField("textureIDs", Flags);
-                    _pumpkinTextureIds = field != null && field.FieldType == typeof(uint[]) ? field : null;
-                }
-                return Read(pumpkin, _pumpkinTextureIds) as uint[];
-            }
-
-            public static void ClearPhotoOverlay(PhotoFrame frame)
-            {
-                if (!_photoResolved)
-                {
-                    _photoResolved = true;
-                    var field = typeof(PhotoFrame).GetField("_overlayTextureCrc", Flags);
-                    _photoOverlayCrc = field != null && IsIdType(field.FieldType) ? field : null;
-                }
-                WriteZero(frame, _photoOverlayCrc);
-            }
-
-            public static bool ResetSculpture(BaseSculpture sculpture)
-            {
-                var type = sculpture.GetType();
-                MethodInfo method;
-                if (!SculptureResetMethods.TryGetValue(type, out method))
-                {
-                    method = null;
-                    foreach (var name in SculptureResetNames)
-                    {
-                        method = type.GetMethod(name, Flags, null, Type.EmptyTypes, null);
-                        if (method != null) break;
-                    }
-                    SculptureResetMethods[type] = method;
-                }
-                if (method == null) return false;
-
-                try
-                {
-                    method.Invoke(sculpture, null);
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("sculpture", $"{type.Name}.{method.Name} failed: {ex.GetBaseException().Message}");
-                    return false;
-                }
-            }
-
-            // Prefers the game's ClearContent; otherwise zeroes the CRC and removes the blobs. False when neither exists.
-            public static bool ClearPaintedImage(PaintedItemStorageEntity painted)
-            {
-                ResolvePainted();
-                if (_paintedClearContent == null && _paintedImageCrc == null) return false;
-
-                if (_paintedClearContent != null)
-                {
-                    try
-                    {
-                        _paintedClearContent.Invoke(painted, null);
-                        return true;
-                    }
-                    catch (Exception ex)
-                    {
-                        WarnThrottled("painted", $"ClearContent failed: {ex.GetBaseException().Message}");
-                        if (_paintedImageCrc == null) return false;
-                    }
-                }
-
-                WriteZero(painted, _paintedImageCrc);
-                if (painted.net != null) RemoveAllBlobs(painted.net.ID, "painted");
-                return true;
-            }
-
-            private static void ResolvePainted()
-            {
-                if (_paintedResolved) return;
-                _paintedResolved = true;
-
-                var type = typeof(PaintedItemStorageEntity);
-                _paintedImageCrc = FindNamed(type, PaintedImageNames, IsIdType) ?? FindCrcMember(type);
-                _paintedClearContent = type.GetMethod("ClearContent", Flags, null, Type.EmptyTypes, null);
-            }
-
-            // FileStorage is keyed by (entity, part): Remove(NetworkableId, part) / RemoveAll(NetworkableId). Cassette ogg is part 0.
-            public static void RemoveAudioBlob(NetworkableId netId)
-            {
-                try
-                {
-                    FileStorage.server.Remove(netId, 0UL);
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("audio", $"FileStorage remove failed for {netId.Value}: {ex.GetBaseException().Message}");
-                }
-            }
-
-            private static void RemoveAllBlobs(NetworkableId netId, string area)
-            {
-                try
-                {
-                    FileStorage.server.RemoveAll(netId);
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled(area, $"FileStorage remove failed for {netId.Value}: {ex.GetBaseException().Message}");
-                }
-            }
-
-            private static MemberInfo Cached(Dictionary<Type, MemberInfo> cache, Type type, Func<Type, MemberInfo> find)
-            {
-                MemberInfo member;
-                if (!cache.TryGetValue(type, out member))
-                {
-                    member = find(type);
-                    cache[type] = member;
-                }
-                return member;
-            }
-
-            private static bool IsIdType(Type type) => type == typeof(uint) || type == typeof(ulong);
-
-            private static bool IsReadable(PropertyInfo property) =>
-                property.CanRead && property.GetIndexParameters().Length == 0;
-
-            private static MemberInfo FindCrcMember(Type type)
-            {
-                for (var t = type; t != null && t != typeof(BaseEntity) && t != typeof(object); t = t.BaseType)
-                {
-                    foreach (var property in t.GetProperties(DeclaredFlags))
-                    {
-                        if (IsIdType(property.PropertyType) && IsReadable(property)
-                            && property.Name.IndexOf("crc", StringComparison.OrdinalIgnoreCase) >= 0)
-                            return property;
-                    }
-                    foreach (var field in t.GetFields(DeclaredFlags))
-                    {
-                        if (IsIdType(field.FieldType)
-                            && field.Name.IndexOf("crc", StringComparison.OrdinalIgnoreCase) >= 0)
-                            return field;
-                    }
-                }
-                return null;
-            }
-
-            private static MemberInfo FindNamed(Type type, string[] names, Func<Type, bool> valueType)
-            {
-                for (var t = type; t != null && t != typeof(BaseEntity) && t != typeof(object); t = t.BaseType)
-                {
-                    foreach (var name in names)
-                    {
-                        var field = t.GetField(name, DeclaredFlags);
-                        if (field != null && valueType(field.FieldType)) return field;
-                        var property = t.GetProperty(name, DeclaredFlags);
-                        if (property != null && valueType(property.PropertyType) && IsReadable(property)) return property;
-                    }
-                }
-                return null;
-            }
-
-            private static object Read(object target, MemberInfo member)
-            {
-                if (member == null || target == null) return null;
-                try
-                {
-                    var field = member as FieldInfo;
-                    return field != null ? field.GetValue(target) : ((PropertyInfo)member).GetValue(target, null);
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("reflection", $"{member.DeclaringType?.Name}.{member.Name}: {ex.GetBaseException().Message}");
-                    return null;
-                }
-            }
-
-            private static uint ReadUInt(object target, MemberInfo member)
-            {
-                object value = Read(target, member);
-                if (value is uint u) return u;
-                if (value is ulong ul) return (uint)ul;
-                return 0;
-            }
-
-            private static void WriteZero(object target, MemberInfo member)
-            {
-                if (member == null || target == null) return;
-                var field = member as FieldInfo;
-                var property = member as PropertyInfo;
-                Type type = field != null ? field.FieldType : property.PropertyType;
-                object zero = type == typeof(ulong) ? (object)0UL : 0u;
-                try
-                {
-                    if (field != null)
-                    {
-                        if (!field.IsInitOnly) field.SetValue(target, zero);
-                    }
-                    else if (property.CanWrite)
-                    {
-                        property.SetValue(target, zero, null);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    WarnThrottled("reflection", $"{member.DeclaringType?.Name}.{member.Name}: {ex.GetBaseException().Message}");
-                }
-            }
-        }
-
         private static string NetIdOf(BaseNetworkable entity) =>
             entity.net.ID.Value.ToString(CultureInfo.InvariantCulture);
 
@@ -2257,6 +2199,10 @@ namespace Oxide.Plugins
 
         private static Vector3 PositionOf(BaseEntity entity) =>
             entity.transform != null ? entity.transform.position : Vector3.zero;
+
+        private static bool IsPng(byte[] data) =>
+            data != null && data.Length > 8
+            && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47;
 
         private static string Sha256Hex(byte[] data)
         {
@@ -2275,7 +2221,7 @@ namespace Oxide.Plugins
                 SaveCreatedTimeKey());
         }
 
-        // North (+Z) = low number, A0 at NW. Must match the panel map grid.
+        // must match the map grid on RustCore, A0 is north-west
         private static string GridLabel(Vector3 position)
         {
             float worldSize = Mathf.Max(1f, ConVar.Server.worldsize);
@@ -2329,11 +2275,8 @@ namespace Oxide.Plugins
             private const float RetryPause = 15f;
             private const float SculptureRescanInterval = 20f;
             private const float ReconcileInterval = 300f;
-            // Every online player's tattoo CRCs are compared this often (two uint reads each).
             private const float TattooScanInterval = 10f;
-            // An artist seen this recently is credited with the next change (sessions end before the poll).
             private const float TattooArtistMemory = 120f;
-            // A tattoo part the panel refused is not re-sent before this, unless it changes.
             private const float TattooRejectPause = 600f;
 
             private struct TattooArtistSeen
@@ -2372,7 +2315,6 @@ namespace Oxide.Plugins
 
             protected override float Interval => 2f;
 
-            // Soft cap: full-sync passes wait here so uploads drain first.
             private bool QueueBusy => _queue.Count >= MaxQueuedJobs || _queuedBytes >= MaxQueuedBytes;
 
             public void RequestFullSync(float delay)
@@ -2381,7 +2323,7 @@ namespace Oxide.Plugins
                 _syncAt = UnityEngine.Time.realtimeSinceStartup + Mathf.Max(0.5f, delay);
             }
 
-            // The CRC lands in FileStorage shortly after the paint hook: read late, retry once if empty.
+            // the CRC appears in FileStorage a bit after the hook
             public void ScheduleCapture(BaseEntity entity, string editorSteamId, int textureIndex, string kind)
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null || Instance == null) return;
@@ -2423,9 +2365,7 @@ namespace Oxide.Plugins
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null) return;
                 if (bytes == null || bytes.Length == 0 || bytes.Length > MaxDrawingBytes) return;
-                string netId = NetIdOf(entity);
-                int face = Math.Max(0, textureIndex);
-                Enqueue(BuildJob(entity, netId, editorSteamId, kind, bytes, face, FaceKey(netId, face), null));
+                Enqueue(BuildJob(entity, editorSteamId, kind, bytes, Math.Max(0, textureIndex), null));
             }
 
             public bool EnqueueFirework(PatternFirework firework, ProtoBuf.PatternFirework.Design design, string editorSteamId, bool force)
@@ -2434,29 +2374,27 @@ namespace Oxide.Plugins
                 string fingerprint = DesignFingerprint(design);
                 if (fingerprint == null) return false;
 
-                string netId = NetIdOf(firework);
-                string key = FaceKey(netId, 0);
+                string key = FaceKey(NetIdOf(firework), 0);
                 if (!force && IsKnown(key, fingerprint)) return false;
 
                 byte[] png = RenderFireworkDesignToPng(design);
                 if (png == null) return false;
-                return Enqueue(BuildJob(firework, netId, editorSteamId, "firework", png, 0, key, fingerprint));
+                return Enqueue(BuildJob(firework, editorSteamId, "firework", png, 0, fingerprint));
             }
 
-            // Sculptures store SDF, not a PNG: the CRC is the fingerprint and a preview is uploaded.
+            // sculptures store an SDF, not a PNG
             public bool EnqueueSculpture(BaseEntity entity, string editorSteamId, bool force)
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null || !(entity is BaseSculpture)) return false;
 
                 uint crc = SculptureCrc(entity);
-                string netId = NetIdOf(entity);
-                string key = FaceKey(netId, 0);
+                string key = FaceKey(NetIdOf(entity), 0);
                 string fingerprint = crc.ToString(CultureInfo.InvariantCulture);
                 if (!force && IsKnown(key, fingerprint)) return false;
 
                 byte[] png = CaptureSculpturePng(entity, crc);
                 if (png == null) return false;
-                return Enqueue(BuildJob(entity, netId, editorSteamId, "pumpkin", png, 0, key, fingerprint));
+                return Enqueue(BuildJob(entity, editorSteamId, "pumpkin", png, 0, fingerprint));
             }
 
             public void EnqueueDestroy(string netId)
@@ -2499,7 +2437,7 @@ namespace Oxide.Plugins
                 PumpUploads();
             }
 
-            // No hook fires on tattoo changes: poll every online player per TattooScanInterval, players in a session every tick.
+            // no hook for tattoo changes
             private void ScanTattoos(float now)
             {
                 bool full = now >= _nextTattooScanAt;
@@ -2532,33 +2470,33 @@ namespace Oxide.Plugins
                     stale.Add(pair.Key);
                 }
                 if (stale == null) return;
-                for (int i = 0; i < stale.Count; i++) _tattooArtists.Remove(stale[i]);
+                foreach (var id in stale) _tattooArtists.Remove(id);
             }
 
-            // Compare one player's tattoo parts with what the panel last acknowledged.
             public void CheckTattoo(BasePlayer player, float now)
             {
                 if (player == null || player.IsDestroyed || player.net == null) return;
 
-                string steamId = player.UserIDString;
-                bool blurred = player.HasFlag(BaseEntity.Flags.Reserved15);
                 string editor = null;
                 TattooArtistSeen seen;
                 if (_tattooArtists.TryGetValue(player.userID, out seen) && now - seen.At <= TattooArtistMemory)
                     editor = seen.SteamId;
 
-                CheckTattooPart(player, steamId, 0, TattooHeadPart, player.tattooHeadCrc, blurred, editor);
-                CheckTattooPart(player, steamId, 1, TattooBodyPart, player.tattooBodyCrc, blurred, editor);
+                CheckTattooPart(player, 0, editor);
+                CheckTattooPart(player, 1, editor);
             }
 
-            private void CheckTattooPart(BasePlayer player, string steamId, int face, ulong part, uint crc, bool blurred, string editor)
+            private void CheckTattooPart(BasePlayer player, int face, string editor)
             {
+                string steamId = player.UserIDString;
+                bool blurred = player.HasFlag(BaseEntity.Flags.Reserved15);
+                ulong part = face == 0 ? TattooHeadPart : TattooBodyPart;
+                uint crc = face == 0 ? player.tattooHeadCrc : player.tattooBodyCrc;
                 string netId = TattooNetIdPrefix + steamId;
                 string key = FaceKey(netId, face);
 
                 if (crc == 0)
                 {
-                    // Only a part the panel holds can be cleared there.
                     string stored;
                     if (Instance == null || !Instance.TryGetFingerprint(key, out stored) || stored == "0") return;
                     if (!_clearedPending.Add(key)) return;
@@ -2570,7 +2508,6 @@ namespace Oxide.Plugins
                     return;
                 }
 
-                // Blur flag and body are part of the fingerprint; the backend dedupes the bytes.
                 bool female = player.IsFemale;
                 string fingerprint = crc.ToString(CultureInfo.InvariantCulture) + (blurred ? ":b" : ":v") + (female ? ":f" : ":m");
                 if (IsKnown(key, fingerprint)) return;
@@ -2608,7 +2545,6 @@ namespace Oxide.Plugins
                     PosY = pos.y,
                     PosZ = pos.z,
                     Grid = GridLabel(pos),
-                    ContentHash = Sha256Hex(bytes),
                     WipeIdentityKey = WipeIdentityKey(),
                     Bytes = bytes,
                     ContentType = "image/png",
@@ -2632,12 +2568,11 @@ namespace Oxide.Plugins
 
                     var entities = index.Live(index.Paintables);
                     float sliceStart = UnityEngine.Time.realtimeSinceStartup;
-                    for (int i = 0; i < entities.Count; i++)
+                    foreach (var entity in entities)
                     {
                         while (QueueBusy && Instance != null && Instance.IsLinked) yield return wait;
                         if (Instance == null || !Instance.IsLinked) yield break;
 
-                        var entity = entities[i];
                         if (entity != null && !entity.IsDestroyed && entity.net != null)
                             SyncEntity(entity);
 
@@ -2658,7 +2593,7 @@ namespace Oxide.Plugins
 
             private void SyncEntity(BaseEntity entity)
             {
-                // Painted item bytes only arrive through OnItemPainted.
+                // bytes only come from OnItemPainted
                 if (entity is PaintedItemStorageEntity) return;
 
                 if (entity is BaseSculpture)
@@ -2681,7 +2616,7 @@ namespace Oxide.Plugins
                     EnqueueFace(entity, null, kind, face, crcs[face], force: false);
             }
 
-            // Sculpt edits have no hook, so CRCs are polled.
+            // no hook for sculpt edits
             private IEnumerator RescanSculptures()
             {
                 _rescanRunning = true;
@@ -2692,10 +2627,9 @@ namespace Oxide.Plugins
 
                     var sculptures = index.Live(index.Sculptures);
                     float sliceStart = UnityEngine.Time.realtimeSinceStartup;
-                    for (int i = 0; i < sculptures.Count; i++)
+                    foreach (var entity in sculptures)
                     {
                         if (QueueBusy || Instance == null) yield break;
-                        var entity = sculptures[i];
                         if (entity != null && !entity.IsDestroyed && entity.net != null)
                             EnqueueSculpture(entity, null, force: false);
 
@@ -2712,7 +2646,6 @@ namespace Oxide.Plugins
                 }
             }
 
-            // Marks paintables destroyed without a kill hook as gone.
             private void Reconcile()
             {
                 var index = Instance?._content;
@@ -2721,7 +2654,7 @@ namespace Oxide.Plugins
                 var live = ContentIndex.NetIds(index.Live(index.Paintables));
                 if (live.Count > MaxReconcileNetIds)
                 {
-                    WarnThrottled("drawings", $"{live.Count} paintables exceed the reconcile cap of {MaxReconcileNetIds}; skipping reconcile");
+                    WarnThrottled("drawings", $"{live.Count} signs and paintings are over the limit of {MaxReconcileNetIds}, removed ones may stay listed on RustCore");
                     return;
                 }
 
@@ -2742,7 +2675,7 @@ namespace Oxide.Plugins
                 int take = Math.Min(MaxGoneBatch, _destroyBuffer.Count);
                 var batch = _destroyBuffer.GetRange(0, take);
                 _destroyBuffer.RemoveRange(0, take);
-                for (int i = 0; i < batch.Count; i++) _destroyPending.Remove(batch[i]);
+                foreach (var item in batch) _destroyPending.Remove(item);
 
                 int takeCleared = Math.Min(MaxGoneBatch, _clearedBuffer.Count);
                 var cleared = _clearedBuffer.GetRange(0, takeCleared);
@@ -2758,10 +2691,9 @@ namespace Oxide.Plugins
                     _ =>
                     {
                         _goneInFlight = false;
-                        // Acknowledged: remember the empty part so it is reported once.
-                        for (int i = 0; i < cleared.Count; i++)
+                        foreach (var part in cleared)
                         {
-                            string key = FaceKey((string)cleared[i]["netId"], (int)cleared[i]["textureIndex"]);
+                            string key = FaceKey((string)part["netId"], (int)part["textureIndex"]);
                             _clearedPending.Remove(key);
                             Instance?.RememberFingerprint(key, "0");
                         }
@@ -2769,23 +2701,21 @@ namespace Oxide.Plugins
                     (code, body) =>
                     {
                         _goneInFlight = false;
-                        // Not acknowledged: the next scan finds the part still empty and queues it again.
-                        for (int i = 0; i < cleared.Count; i++)
-                            _clearedPending.Remove(FaceKey((string)cleared[i]["netId"], (int)cleared[i]["textureIndex"]));
+                        foreach (var part in cleared)
+                            _clearedPending.Remove(FaceKey((string)part["netId"], (int)part["textureIndex"]));
                     });
             }
 
             private bool EnqueueFace(BaseEntity entity, string editorSteamId, string kind, int face, uint crc, bool force)
             {
                 if (crc == 0) return false;
-                string netId = NetIdOf(entity);
-                string key = FaceKey(netId, face);
+                string key = FaceKey(NetIdOf(entity), face);
                 string fingerprint = crc.ToString(CultureInfo.InvariantCulture);
                 if (!force && IsKnown(key, fingerprint)) return false;
 
                 byte[] bytes = ReadFace(entity.net.ID, face, crc);
                 if (bytes == null) return false;
-                return Enqueue(BuildJob(entity, netId, editorSteamId, kind, bytes, face, key, fingerprint));
+                return Enqueue(BuildJob(entity, editorSteamId, kind, bytes, face, fingerprint));
             }
 
             private bool IsKnown(string key, string fingerprint)
@@ -2803,10 +2733,9 @@ namespace Oxide.Plugins
                 if (_queuedFingerprints.TryGetValue(job.FingerprintKey, out queued) && queued == job.Fingerprint)
                     return true;
 
-                // Hook-driven captures may go past the soft cap; this is the hard ceiling.
                 if (_queue.Count >= MaxQueuedJobs * 2 || _queuedBytes + job.Bytes.Length > MaxQueuedBytes * 2)
                 {
-                    WarnThrottled("drawings", "upload queue is full; dropping a capture");
+                    WarnThrottled("drawings", "too many images waiting, one was skipped");
                     return false;
                 }
 
@@ -2834,22 +2763,35 @@ namespace Oxide.Plugins
                     return;
                 }
 
-                var pump = Engine?.Http;
-                if (pump == null) return;
+                if (Engine?.Http == null) return;
 
                 var job = _queue.Dequeue();
                 _queuedBytes -= job.Bytes.Length;
                 _uploadInFlight = true;
 
-                pump.Enqueue(
-                    Instance.BuildUrl(DrawingsPath),
-                    UnityWebRequest.kHttpVerbPOST,
-                    BuildHeaders(job),
-                    null,
-                    (code, body) => OnUploadDone(job, code),
-                    HttpLane.Bulk,
-                    job.Bytes,
-                    30);
+                if (job.ContentHash != null) Upload(job);
+                else StartCoroutine(InBackground(() => Sha256Hex(job.Bytes), hash => { job.ContentHash = hash; Upload(job); }));
+            }
+
+            private void Upload(DrawingUploadJob job)
+            {
+                var pump = Engine?.Http;
+                if (job.ContentHash == null || pump == null || Instance == null)
+                {
+                    OnUploadDone(job, 0);
+                    return;
+                }
+
+                pump.Enqueue(new HttpJob
+                {
+                    Url = BuildUrl(DrawingsPath),
+                    Method = UnityWebRequest.kHttpVerbPOST,
+                    Headers = BuildHeaders(job),
+                    BinaryBody = job.Bytes,
+                    OnComplete = (code, body) => OnUploadDone(job, code),
+                    Lane = HttpLane.Bulk,
+                    TimeoutSeconds = 30
+                });
             }
 
             private void OnUploadDone(DrawingUploadJob job, int code)
@@ -2875,7 +2817,6 @@ namespace Oxide.Plugins
                     ForgetQueued(job);
                     WarnThrottled("drawings", $"upload for entity {job.EntityNetId} failed with HTTP {code}");
                     _nextUploadAt = now + UploadSpacing;
-                    // Tattoos are polled, not hooked: without this a refused part is re-read and re-sent every scan.
                     if (job.Kind == "tattoo")
                         _tattooRejected[job.FingerprintKey] = new TattooRejected { Fingerprint = job.Fingerprint, RetryAt = now + TattooRejectPause };
                 }
@@ -2912,20 +2853,20 @@ namespace Oxide.Plugins
                 return headers;
             }
 
-            private static DrawingUploadJob BuildJob(
-                BaseEntity entity, string netId, string editorSteamId, string kind, byte[] bytes,
-                int textureIndex, string fingerprintKey, string fingerprint)
+            private static DrawingUploadJob BuildJob(BaseEntity entity, string editorSteamId, string kind,
+                                                      byte[] bytes, int face, string fingerprint)
             {
                 if (bytes == null || bytes.Length == 0) return null;
 
-                string hash = Sha256Hex(bytes);
+                string eventId = NewEventId();
+                string netId = NetIdOf(entity);
                 Vector3 pos = PositionOf(entity);
                 return new DrawingUploadJob
                 {
-                    EventId = NewEventId(),
+                    EventId = eventId,
                     EntityNetId = netId,
                     Kind = kind ?? "other",
-                    TextureIndex = Math.Max(0, textureIndex),
+                    TextureIndex = face,
                     EntityPrefab = entity.PrefabName ?? "",
                     EditorSteamId = editorSteamId ?? "",
                     OwnerSteamId = OwnerIdOf(entity),
@@ -2933,13 +2874,12 @@ namespace Oxide.Plugins
                     PosY = pos.y,
                     PosZ = pos.z,
                     Grid = GridLabel(pos),
-                    ContentHash = hash,
                     WipeIdentityKey = WipeIdentityKey(),
                     Bytes = bytes,
                     ContentType = "image/png",
                     EditedAt = UtcNow(),
-                    FingerprintKey = fingerprintKey,
-                    Fingerprint = fingerprint ?? hash
+                    FingerprintKey = FaceKey(netId, face),
+                    Fingerprint = fingerprint ?? eventId
                 };
             }
 
@@ -2954,7 +2894,7 @@ namespace Oxide.Plugins
                 var pumpkin = entity as CarvablePumpkin;
                 if (pumpkin != null)
                 {
-                    var ids = Members.PumpkinTextureIds(pumpkin);
+                    var ids = pumpkin.textureIDs;
                     if (ids != null && ids.Length > 0) return ids;
                 }
 
@@ -2962,7 +2902,6 @@ namespace Oxide.Plugins
                 return signage != null ? signage.GetTextureCRCs() : null;
             }
 
-            // FileStorage.Get(NetworkableId, ulong slot, uint crc); the slot is the face index.
             private static byte[] ReadFace(NetworkableId netId, int face, uint crc)
             {
                 byte[] data;
@@ -2978,10 +2917,10 @@ namespace Oxide.Plugins
                 return data != null && data.Length > 0 && data.Length <= MaxDrawingBytes ? data : null;
             }
 
-            // Falls back to net id ^ owner so a sculpture without a readable CRC still lists once.
             private static uint SculptureCrc(BaseEntity entity)
             {
-                uint crc = Members.SculptureCrcOf(entity);
+                var sculpture = entity as BaseSculpture;
+                uint crc = sculpture != null ? sculpture.GetContentCRCs[0] : 0;
                 if (crc != 0) return crc;
                 ulong seed = entity.net.ID.Value ^ entity.OwnerID;
                 return (uint)(seed ^ (seed >> 32));
@@ -2998,20 +2937,10 @@ namespace Oxide.Plugins
                 {
                     WarnThrottled("drawings", $"FileStorage read failed for sculpture {entity.net.ID.Value}: {ex.Message}");
                 }
-                return IsPngBytes(raw) ? raw : RenderSculpturePlaceholderPng(crc);
+                return IsPng(raw) ? raw : RenderSculpturePlaceholderPng(crc);
             }
 
-            private static bool IsPngBytes(byte[] data)
-            {
-                return data != null
-                    && data.Length > 8
-                    && data[0] == 0x89
-                    && data[1] == 0x50
-                    && data[2] == 0x4E
-                    && data[3] == 0x47;
-            }
-
-            // Sculptures have no texture: the CRC is encoded into a small PNG so each edit gets a new hash.
+            // no texture to read, so draw a placeholder from the CRC
             private static byte[] RenderSculpturePlaceholderPng(uint crc)
             {
                 const int size = 256;
@@ -3046,9 +2975,8 @@ namespace Oxide.Plugins
                 if (stars == null || stars.Count == 0) return null;
 
                 ulong hash = 14695981039346656037UL;
-                for (int i = 0; i < stars.Count; i++)
+                foreach (var star in stars)
                 {
-                    var star = stars[i];
                     hash = Mix(hash, star.position.x);
                     hash = Mix(hash, star.position.y);
                     hash = Mix(hash, star.color.r);
@@ -3076,9 +3004,8 @@ namespace Oxide.Plugins
                 const int size = 250;
                 const int radius = 9;
                 var pixels = new Color32[size * size];
-                for (int index = 0; index < stars.Count; index++)
+                foreach (var star in stars)
                 {
-                    var star = stars[index];
                     int cx = (int)((star.position.x + 1f) * 125f);
                     int cy = (int)((-star.position.y + 1f) * 125f);
                     var col = new Color32(
@@ -3142,14 +3069,11 @@ namespace Oxide.Plugins
             public string EditedAt;
             public string FingerprintKey;
             public string Fingerprint;
-            // Tattoos only: "true" / "false" when the player's blur flag is known.
             public string Blurred;
-            // Tattoos only: "male" / "female", the body the part is drawn on (BasePlayer.IsFemale).
             public string TattooBody;
             public int Attempts;
         }
 
-        // Vending shop names and sleeping bag / bed nicknames.
         private class NamedContentWorker : RCoreWorker
         {
             private const int MaxPending = 5000;
@@ -3160,7 +3084,6 @@ namespace Oxide.Plugins
             private const float ChainDelay = 1.5f;
 
             private readonly Dictionary<string, NamedContentItemDto> _pending = new Dictionary<string, NamedContentItemDto>(StringComparer.Ordinal);
-            // netId -> last title sent or queued, compared without allocating.
             private readonly Dictionary<ulong, string> _titles = new Dictionary<ulong, string>();
             private readonly List<string> _destroyBuffer = new List<string>(32);
             private readonly HashSet<string> _destroyPending = new HashSet<string>();
@@ -3194,7 +3117,6 @@ namespace Oxide.Plugins
                 Instance?.ForgetFingerprint(NamedKey(netId));
             }
 
-            // Queues the entity when its title differs from the last one sent or queued.
             public void ObserveEntity(BaseEntity entity)
             {
                 string kind;
@@ -3256,10 +3178,10 @@ namespace Oxide.Plugins
 
                     var entities = index.Live(index.Named);
                     float sliceStart = UnityEngine.Time.realtimeSinceStartup;
-                    for (int i = 0; i < entities.Count; i++)
+                    foreach (var entity in entities)
                     {
                         if (Instance == null || !Instance.IsLinked) yield break;
-                        SyncEntity(entities[i]);
+                        SyncEntity(entity);
 
                         if (UnityEngine.Time.realtimeSinceStartup - sliceStart >= FrameBudgetSeconds)
                         {
@@ -3298,20 +3220,20 @@ namespace Oxide.Plugins
                 if (QueueItem(entity, netId, kind, title)) _titles[id] = title;
             }
 
-            // Picks up renames after placement; there is no rename hook for bags and shops.
+            // no rename hook for bags and shops
             private void Rescan()
             {
                 var index = Instance?._content;
                 if (index == null || !index.Ready) return;
                 var entities = index.Live(index.Named);
-                for (int i = 0; i < entities.Count; i++) ObserveEntity(entities[i]);
+                foreach (var entity in entities) ObserveEntity(entity);
             }
 
             private bool QueueItem(BaseEntity entity, string netId, string kind, string title)
             {
                 if (!_pending.ContainsKey(netId) && _pending.Count >= MaxPending)
                 {
-                    WarnThrottled("named-content", "pending queue is full; dropping a title update");
+                    WarnThrottled("named-content", "too many names waiting, one was skipped");
                     return false;
                 }
 
@@ -3325,7 +3247,7 @@ namespace Oxide.Plugins
                     PosY = pos.y,
                     PosZ = pos.z,
                     Grid = GridLabel(pos),
-                    OwnerSteamId = OwnerIdOf(entity),
+                    OwnerSteamId = entity.OwnerID != 0UL ? OwnerIdOf(entity) : null,
                     WipeIdentityKey = WipeIdentityKey()
                 };
                 return true;
@@ -3349,7 +3271,7 @@ namespace Oxide.Plugins
                         live = ContentIndex.NetIds(index.Live(index.Named));
                         if (live.Count > MaxReconcileNetIds)
                         {
-                            WarnThrottled("named-content", $"{live.Count} shops and bags exceed the reconcile cap of {MaxReconcileNetIds}; skipping reconcile");
+                            WarnThrottled("named-content", $"{live.Count} shops and bags are over the limit of {MaxReconcileNetIds}, removed ones may stay listed on RustCore");
                             live = null;
                         }
                     }
@@ -3361,35 +3283,19 @@ namespace Oxide.Plugins
                 var batch = TakePending(UploadBatch);
                 var payload = new NamedContentBatchDto
                 {
-                    Items = new List<NamedContentItemWire>(batch.Count),
+                    Items = batch,
                     Reconcile = reconcile,
                     LiveNetIds = live,
                     WipeIdentityKey = reconcile ? WipeIdentityKey() : null
                 };
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    var src = batch[i];
-                    payload.Items.Add(new NamedContentItemWire
-                    {
-                        EntityNetId = src.EntityNetId,
-                        Kind = src.Kind,
-                        Title = src.Title,
-                        PosX = src.PosX,
-                        PosY = src.PosY,
-                        PosZ = src.PosZ,
-                        Grid = src.Grid,
-                        OwnerSteamId = string.IsNullOrEmpty(src.OwnerSteamId) ? null : src.OwnerSteamId,
-                        WipeIdentityKey = src.WipeIdentityKey
-                    });
-                }
 
                 _uploadInFlight = true;
                 Send<JObject>(NamedContentPath, payload,
                     _ =>
                     {
                         _uploadInFlight = false;
-                        for (int i = 0; i < batch.Count; i++)
-                            Instance?.RememberFingerprint(NamedKey(batch[i].EntityNetId), batch[i].Kind + "|" + batch[i].Title);
+                        foreach (var item in batch)
+                            Instance?.RememberFingerprint(NamedKey(item.EntityNetId), item.Kind + "|" + item.Title);
                         if (_pending.Count > 0 && !IsInvoking(nameof(FlushPending)))
                             Invoke(nameof(FlushPending), ChainDelay);
                     },
@@ -3413,15 +3319,14 @@ namespace Oxide.Plugins
                     if (batch.Count >= max) break;
                     batch.Add(pair.Value);
                 }
-                for (int i = 0; i < batch.Count; i++) _pending.Remove(batch[i].EntityNetId);
+                foreach (var item in batch) _pending.Remove(item.EntityNetId);
                 return batch;
             }
 
             private void Requeue(List<NamedContentItemDto> batch)
             {
-                for (int i = 0; i < batch.Count; i++)
+                foreach (var item in batch)
                 {
-                    var item = batch[i];
                     if (!_pending.ContainsKey(item.EntityNetId)) _pending[item.EntityNetId] = item;
                 }
             }
@@ -3431,7 +3336,7 @@ namespace Oxide.Plugins
                 int take = Math.Min(MaxGoneBatch, _destroyBuffer.Count);
                 var batch = _destroyBuffer.GetRange(0, take);
                 _destroyBuffer.RemoveRange(0, take);
-                for (int i = 0; i < batch.Count; i++) _destroyPending.Remove(batch[i]);
+                foreach (var item in batch) _destroyPending.Remove(item);
 
                 _goneInFlight = true;
                 Send<JObject>(
@@ -3470,7 +3375,6 @@ namespace Oxide.Plugins
             }
         }
 
-        // Cassette audio: FileStorage ogg blob, audio CRC as the change fingerprint.
         private class AudioWorker : RCoreWorker
         {
             private const int MaxQueuedJobs = 64;
@@ -3482,7 +3386,6 @@ namespace Oxide.Plugins
             private const float RetryPause = 15f;
 
             private readonly Queue<AudioUploadJob> _queue = new Queue<AudioUploadJob>();
-            // netId -> audio CRC last sent or queued.
             private readonly Dictionary<ulong, uint> _crcByNetId = new Dictionary<ulong, uint>();
             private readonly List<string> _destroyBuffer = new List<string>(32);
             private readonly HashSet<string> _destroyPending = new HashSet<string>();
@@ -3516,7 +3419,6 @@ namespace Oxide.Plugins
                 ForgetCrc(netId);
             }
 
-            // Forget the cached CRC after panel audio_clear (entity kept, bytes wiped).
             public void ForgetCrc(string netId)
             {
                 if (string.IsNullOrEmpty(netId)) return;
@@ -3569,12 +3471,12 @@ namespace Oxide.Plugins
 
                     var entities = index.Live(index.Cassettes);
                     float sliceStart = UnityEngine.Time.realtimeSinceStartup;
-                    for (int i = 0; i < entities.Count; i++)
+                    foreach (var entity in entities)
                     {
                         while (QueueBusy && Instance != null && Instance.IsLinked) yield return wait;
                         if (Instance == null || !Instance.IsLinked) yield break;
 
-                        TryQueue(entities[i], null);
+                        TryQueue(entity, null);
 
                         if (UnityEngine.Time.realtimeSinceStartup - sliceStart >= FrameBudgetSeconds)
                         {
@@ -3604,7 +3506,8 @@ namespace Oxide.Plugins
             {
                 if (entity == null || entity.IsDestroyed || entity.net == null || QueueBusy) return false;
 
-                uint crc = Members.CassetteAudioIdOf(entity);
+                var cassette = entity as Cassette;
+                uint crc = cassette != null ? cassette.AudioId : 0;
                 if (crc == 0) return false;
 
                 ulong id = entity.net.ID.Value;
@@ -3635,7 +3538,7 @@ namespace Oxide.Plugins
                 var live = ContentIndex.NetIds(index.Live(index.Cassettes));
                 if (live.Count > MaxReconcileNetIds)
                 {
-                    WarnThrottled("audio", $"{live.Count} cassettes exceed the reconcile cap of {MaxReconcileNetIds}; skipping reconcile");
+                    WarnThrottled("audio", $"{live.Count} cassettes are over the limit of {MaxReconcileNetIds}, removed ones may stay listed on RustCore");
                     return;
                 }
 
@@ -3656,7 +3559,7 @@ namespace Oxide.Plugins
                 int take = Math.Min(MaxGoneBatch, _destroyBuffer.Count);
                 var batch = _destroyBuffer.GetRange(0, take);
                 _destroyBuffer.RemoveRange(0, take);
-                for (int i = 0; i < batch.Count; i++) _destroyPending.Remove(batch[i]);
+                foreach (var item in batch) _destroyPending.Remove(item);
 
                 _goneInFlight = true;
                 Send<JObject>(
@@ -3671,22 +3574,35 @@ namespace Oxide.Plugins
                 if (_uploadInFlight || _queue.Count == 0) return;
                 if (UnityEngine.Time.realtimeSinceStartup < _nextUploadAt) return;
 
-                var pump = Engine?.Http;
-                if (pump == null) return;
+                if (Engine?.Http == null) return;
 
                 var job = _queue.Dequeue();
                 _queuedBytes -= job.Bytes.Length;
                 _uploadInFlight = true;
 
-                pump.Enqueue(
-                    Instance.BuildUrl(AudioPath),
-                    UnityWebRequest.kHttpVerbPOST,
-                    BuildHeaders(job),
-                    null,
-                    (code, body) => OnUploadDone(job, code),
-                    HttpLane.Bulk,
-                    job.Bytes,
-                    30);
+                if (job.ContentHash != null) Upload(job);
+                else StartCoroutine(InBackground(() => Sha256Hex(job.Bytes), hash => { job.ContentHash = hash; Upload(job); }));
+            }
+
+            private void Upload(AudioUploadJob job)
+            {
+                var pump = Engine?.Http;
+                if (job.ContentHash == null || pump == null || Instance == null)
+                {
+                    OnUploadDone(job, 0);
+                    return;
+                }
+
+                pump.Enqueue(new HttpJob
+                {
+                    Url = BuildUrl(AudioPath),
+                    Method = UnityWebRequest.kHttpVerbPOST,
+                    Headers = BuildHeaders(job),
+                    BinaryBody = job.Bytes,
+                    OnComplete = (code, body) => OnUploadDone(job, code),
+                    Lane = HttpLane.Bulk,
+                    TimeoutSeconds = 30
+                });
             }
 
             private void OnUploadDone(AudioUploadJob job, int code)
@@ -3743,7 +3659,8 @@ namespace Oxide.Plugins
             private static AudioUploadJob BuildJob(BaseEntity entity, ulong id, string netId, string recorderSteamId, byte[] bytes, uint crc)
             {
                 Vector3 pos = PositionOf(entity);
-                float maxLength = Members.CassetteLengthOf(entity);
+                var cassette = entity as Cassette;
+                float maxLength = cassette != null ? cassette.MaxCassetteLength : 0f;
 
                 return new AudioUploadJob
                 {
@@ -3758,7 +3675,6 @@ namespace Oxide.Plugins
                     PosY = pos.y,
                     PosZ = pos.z,
                     Grid = GridLabel(pos),
-                    ContentHash = Sha256Hex(bytes),
                     WipeIdentityKey = WipeIdentityKey(),
                     Bytes = bytes,
                     ContentType = IsOggHeader(bytes) ? "audio/ogg" : "application/octet-stream",
@@ -3827,28 +3743,15 @@ namespace Oxide.Plugins
             public int Attempts;
         }
 
-        private class NamedContentItemDto
-        {
-            public string EntityNetId;
-            public string Kind;
-            public string Title;
-            public float PosX;
-            public float PosY;
-            public float PosZ;
-            public string Grid;
-            public string OwnerSteamId;
-            public string WipeIdentityKey;
-        }
-
         private class NamedContentBatchDto
         {
-            [JsonProperty("items")] public List<NamedContentItemWire> Items;
+            [JsonProperty("items")] public List<NamedContentItemDto> Items;
             [JsonProperty("reconcile", NullValueHandling = NullValueHandling.Ignore)] public bool? Reconcile;
             [JsonProperty("liveNetIds", NullValueHandling = NullValueHandling.Ignore)] public List<string> LiveNetIds;
             [JsonProperty("wipeIdentityKey", NullValueHandling = NullValueHandling.Ignore)] public string WipeIdentityKey;
         }
 
-        private class NamedContentItemWire
+        private class NamedContentItemDto
         {
             [JsonProperty("entityNetId")] public string EntityNetId;
             [JsonProperty("kind")] public string Kind;
@@ -3861,7 +3764,6 @@ namespace Oxide.Plugins
             [JsonProperty("wipeIdentityKey")] public string WipeIdentityKey;
         }
 
-        // Premium, Verified and Rust+ status for the heartbeat roster. Read-only; unknown stays null and is not sent.
         private class RustStatusWorker : RCoreWorker
         {
             private const float FirstReadDelay = 15f;
@@ -3883,11 +3785,6 @@ namespace Oxide.Plugins
                 public bool? Locked;
                 public float PairingAt = -1f;
             }
-
-            private static bool _resolved;
-            private static FieldInfo _tokensField;
-            private static MethodInfo _queryInt;
-            private static FieldInfo _channelCountsField;
 
             private readonly Dictionary<ulong, Entry> _entries = new Dictionary<ulong, Entry>();
             private readonly HashSet<ulong> _live = new HashSet<ulong>();
@@ -3921,7 +3818,7 @@ namespace Oxide.Plugins
                         entry = new Entry { SeenAt = now };
                         _entries[id] = entry;
                     }
-                    // Premium is fetched asynchronously on connect; read once it had time to land.
+                    // premium status loads after connect
                     if (now - entry.SeenAt < FirstReadDelay) continue;
 
                     if (entry.PremiumAt < 0f || now - entry.PremiumAt >= PremiumInterval)
@@ -3936,7 +3833,6 @@ namespace Oxide.Plugins
                     }
                     if (serverVerified)
                     {
-                        // The join gate already checked every connected player.
                         entry.Verified = true;
                         entry.VerifiedAt = now;
                     }
@@ -3952,7 +3848,7 @@ namespace Oxide.Plugins
                     var gone = new List<ulong>();
                     foreach (var id in _entries.Keys)
                         if (!_live.Contains(id)) gone.Add(id);
-                    for (int i = 0; i < gone.Count; i++) _entries.Remove(gone[i]);
+                    foreach (var id in gone) _entries.Remove(id);
                 }
 
                 if (needVerified != null) RequestVerified(needVerified, now);
@@ -3984,12 +3880,11 @@ namespace Oxide.Plugins
                 }
             }
 
-            // Read-only: never GetOrGenerateAppToken, it inserts a token when none exists.
+            // don't use GetOrGenerateAppToken here, it creates tokens
             private static void ReadPairing(ulong id, Entry entry)
             {
-                Resolve();
-                object db = _tokensField != null ? _tokensField.GetValue(null) : null;
-                if (db == null || _queryInt == null)
+                var db = UserPersistance.tokens;
+                if (db == null)
                 {
                     entry.Paired = null;
                     entry.Locked = null;
@@ -3997,8 +3892,8 @@ namespace Oxide.Plugins
                 }
                 try
                 {
-                    int token = (int)_queryInt.Invoke(db, new object[] { "SELECT token FROM data WHERE userid = ?", id });
-                    int locked = (int)_queryInt.Invoke(db, new object[] { "SELECT locked FROM data WHERE userid = ?", id });
+                    int token = db.Query<int, ulong>("SELECT token FROM data WHERE userid = ?", id);
+                    int locked = db.Query<int, ulong>("SELECT locked FROM data WHERE userid = ?", id);
                     entry.Paired = token != 0;
                     entry.Locked = locked != 0;
                 }
@@ -4015,11 +3910,7 @@ namespace Oxide.Plugins
                 try
                 {
                     if (!CompanionServer.Server.IsEnabled) return null;
-                    Resolve();
-                    var listener = CompanionServer.Server.Listener;
-                    var counts = listener != null && _channelCountsField != null
-                        ? _channelCountsField.GetValue(listener) as Dictionary<ulong, int>
-                        : null;
+                    var counts = CompanionServer.Server.Listener?._playerChannelCounts;
                     if (counts == null) return null;
                     lock (counts)
                     {
@@ -4034,7 +3925,7 @@ namespace Oxide.Plugins
                 }
             }
 
-            // The continuation may run off the main thread; Tick applies the result.
+            // the callback may run on another thread
             private void RequestVerified(List<ulong> ids, float now)
             {
                 lock (_verifiedLock)
@@ -4089,54 +3980,20 @@ namespace Oxide.Plugins
                     _verifiedFailed = false;
                 }
 
-                for (int i = 0; i < batch.Count; i++)
+                foreach (var item in batch)
                 {
                     Entry entry;
-                    if (!_entries.TryGetValue(batch[i], out entry)) continue;
+                    if (!_entries.TryGetValue(item, out entry)) continue;
                     if (failed)
                     {
-                        // Keep what we knew; try again sooner than the normal interval.
                         entry.VerifiedAt = now - VerifiedInterval + VerifiedRetry;
                         continue;
                     }
                     bool verified;
-                    entry.Verified = result.TryGetValue(batch[i], out verified) ? verified : (bool?)null;
+                    entry.Verified = result.TryGetValue(item, out verified) ? verified : (bool?)null;
                     entry.VerifiedAt = now;
                 }
                 if (failed) WarnThrottled("rust-status", "verified check did not answer; retrying in 5 minutes");
-            }
-
-            // Carbon publicizes Assembly-CSharp at runtime, so look up Public and NonPublic.
-            private static void Resolve()
-            {
-                if (_resolved) return;
-                _resolved = true;
-                const BindingFlags StaticAny = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-                const BindingFlags InstanceAny = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-
-                _tokensField = typeof(UserPersistance).GetField("tokens", StaticAny);
-                if (_tokensField != null)
-                {
-                    // Facepunch.Sqlite.Database.Query<TResult, TArg>(string sql, TArg arg), by reflection so
-                    // the plugin does not need a compile-time reference to Facepunch.Sqlite.
-                    foreach (var method in _tokensField.FieldType.GetMethods(BindingFlags.Instance | BindingFlags.Public))
-                    {
-                        if (method.Name != "Query" || !method.IsGenericMethodDefinition) continue;
-                        var generic = method.GetGenericArguments();
-                        var parameters = method.GetParameters();
-                        if (generic.Length != 2 || parameters.Length != 2) continue;
-                        if (parameters[0].ParameterType != typeof(string) || parameters[1].ParameterType != generic[1]) continue;
-                        if (method.ReturnType != generic[0]) continue;
-                        _queryInt = method.MakeGenericMethod(typeof(int), typeof(ulong));
-                        break;
-                    }
-                }
-                _channelCountsField = typeof(CompanionServer.Listener).GetField("_playerChannelCounts", InstanceAny);
-
-                if (_tokensField == null || _queryInt == null)
-                    WarnThrottled("rust-status", "Rust+ token table not found on this build; pairing stays unknown");
-                if (_channelCountsField == null)
-                    WarnThrottled("rust-status", "Rust+ channel counts not found on this build; connection stays unknown");
             }
         }
 
@@ -4145,6 +4002,7 @@ namespace Oxide.Plugins
             private Dictionary<string, Func<JToken, TaskResult>> _handlers;
 
             protected override float Interval => QueuePollInterval;
+            protected override bool FastRetry => true;
 
             private Dictionary<string, Func<JToken, TaskResult>> Handlers
             {
@@ -4155,16 +4013,7 @@ namespace Oxide.Plugins
                 }
             }
 
-            private Dictionary<string, TaskResult> PendingAck
-            {
-                get
-                {
-                    if (Instance?._tasks == null) return null;
-                    if (Instance._tasks.PendingAck == null)
-                        Instance._tasks.PendingAck = new Dictionary<string, TaskResult>();
-                    return Instance._tasks.PendingAck;
-                }
-            }
+            private Dictionary<string, TaskResult> PendingAck => Instance?._tasks?.PendingAck;
 
             protected override void Tick()
             {
@@ -4182,7 +4031,7 @@ namespace Oxide.Plugins
                     {
                         Dispatch(tasks);
                         FlushAckIfIdle();
-                    }, null, RequestMethod.GET);
+                    }, null, RequestMethod.GET, QueueTimeoutSeconds);
             }
 
             public void Dispatch(List<QueueTaskDto> tasks)
@@ -4246,7 +4095,6 @@ namespace Oxide.Plugins
 
             private void QueueAck(Dictionary<string, TaskResult> results)
             {
-                if (results == null || results.Count == 0) return;
                 var pending = PendingAck;
                 if (pending == null) return;
 
@@ -4395,7 +4243,7 @@ namespace Oxide.Plugins
 
             if (ent is BaseSculpture)
             {
-                // FileStorage gets the sculpture CRC shortly after placement.
+                // the CRC is written after placement
                 timer.Once(0.5f, () => _engine?.Drawings?.EnqueueSculpture(ent, editor, force: true));
                 return;
             }
@@ -4430,27 +4278,6 @@ namespace Oxide.Plugins
                     _engine.Audio?.EnqueueDestroy(netId);
                     break;
             }
-        }
-
-        // A cassette destroyed through its item can skip the entity kill path.
-        private void OnItemRemove(Item item)
-        {
-            if (item?.info == null) return;
-
-            bool isCassette;
-            int itemId = item.info.itemid;
-            if (!_cassetteItemIds.TryGetValue(itemId, out isCassette))
-            {
-                isCassette = (item.info.shortname ?? "").IndexOf("cassette", StringComparison.OrdinalIgnoreCase) >= 0;
-                _cassetteItemIds[itemId] = isCassette;
-            }
-            if (!isCassette) return;
-
-            var held = item.GetHeldEntity();
-            if (held == null || held.net == null) return;
-
-            _content.Remove(held);
-            if (IsLinked) _engine?.Audio?.EnqueueDestroy(NetIdOf(held));
         }
 
         private void OnClientAuth(Network.Connection connection)
@@ -4526,9 +4353,8 @@ namespace Oxide.Plugins
         private void OnTeamDisband(RelationshipManager.PlayerTeam team)
         {
             if (team == null || team.members == null) return;
-            for (int i = 0; i < team.members.Count; i++)
+            foreach (var id in team.members)
             {
-                ulong id = team.members[i];
                 if (!IsRealSteamId(id)) continue;
                 string steamId = id.ToString();
                 RecordTeamChange("disband", team, steamId, steamId);
@@ -4563,7 +4389,7 @@ namespace Oxide.Plugins
                 return false;
             }
 
-            // Capture before IQChat/BetterChat OnPlayerChat (they return false and skip later plugins).
+            // IQChat and BetterChat stop the chat hooks, so chat is read here
             EnqueueChatCapture(connection.player as BasePlayer, steamId, body, ChannelFromSayCommand(text));
             return null;
         }
@@ -4588,7 +4414,6 @@ namespace Oxide.Plugins
                 return false;
             }
 
-            // Ingest happens in OnClientCommand, IQChat always returns false from OnPlayerChat.
             return null;
         }
 
@@ -4629,7 +4454,7 @@ namespace Oxide.Plugins
             if (!_voiceToastCooldowns.TryGetValue(player.userID, out lastWarning)
                 || UnityEngine.Time.realtimeSinceStartup - lastWarning > VoiceToastCooldown)
             {
-                string timeLeft = FormatTimeRemaining(mute.ExpiresAtParsed ?? ParseExpiry(mute.ExpiresAt));
+                string timeLeft = FormatTimeRemaining(mute.ExpiresAtParsed ?? ParseExpiry(mute.ExpiresAt), player.UserIDString);
                 SendToast(player, Message("Mute.VoiceBlocked", player, timeLeft));
                 _voiceToastCooldowns[player.userID] = UnityEngine.Time.realtimeSinceStartup;
             }
@@ -4664,14 +4489,16 @@ namespace Oxide.Plugins
             var initiator = info.InitiatorPlayer;
             if (initiator == null || initiator == player || !IsRealSteamId(initiator.userID)) return;
 
-            _woundedHits[player.UserIDString] = new HitRecord(
-                initiator.UserIDString,
-                initiator.displayName ?? "Unknown",
-                WeaponName(info),
-                info.ProjectileDistance,
-                info.isHeadshot,
-                BodyPart(info),
-                UnityEngine.Time.realtimeSinceStartup);
+            _woundedHits[player.UserIDString] = new HitRecord
+            {
+                InitiatorSteamId = initiator.UserIDString,
+                InitiatorName = initiator.displayName ?? "Unknown",
+                Weapon = WeaponName(info),
+                Distance = info.ProjectileDistance,
+                IsHeadshot = info.isHeadshot,
+                BodyPart = BodyPart(info),
+                RecordedAt = UnityEngine.Time.realtimeSinceStartup
+            };
         }
 
         private void OnPlayerRespawned(BasePlayer player)
@@ -4697,11 +4524,7 @@ namespace Oxide.Plugins
             _woundedHits.Remove(victimId);
 
             var death = BuildDeathEvent(player, info, hasWound, wound);
-            // Only PvP kills are reported. PvE, suicide and environment deaths are skipped.
-            if (death.DeathType != "pvp"
-                || string.IsNullOrEmpty(death.KillerSteamId)
-                || death.KillerSteamId == death.VictimSteamId)
-                return;
+            if (death == null) return;
 
             ulong victimUserId = player.userID;
             NextTick(() =>
@@ -4751,27 +4574,28 @@ namespace Oxide.Plugins
             string content = task?.Message ?? task?.Text ?? task?.Content;
             if (string.IsNullOrEmpty(content)) return TaskResult.Fail("EMPTY_MESSAGE", "no message body");
 
-            string sender = string.IsNullOrEmpty(task.Name) ? "Admin" : task.Name;
             int channel = task.Channel == "TEAM" ? 1 : 0;
 
             bool hasTarget = !string.IsNullOrEmpty(task.TargetSteamId) && ulong.TryParse(task.TargetSteamId, out _);
-            string header = hasTarget
-                ? $"<color=#C4A882><size=12>Private message from Administrator {sender}</size></color>"
-                : $"<color=#C4A882><size=12>Message from Administrator {sender}</size></color>";
-            string formatted = $"{header}\n{content}";
-
             if (hasTarget)
             {
                 BasePlayer target;
                 TaskResult error;
                 if (!TryResolvePlayer(task.TargetSteamId, out target, out error)) return error;
-                target.SendConsoleCommand("chat.add", channel, _config.AvatarSteamId, formatted);
+                target.SendConsoleCommand("chat.add", channel, _config.AvatarSteamId, AdminMessage("Admin.PrivateMessage", target, task.Name, content));
                 return TaskResult.Ok();
             }
 
-            Broadcast(channel, formatted);
+            foreach (var player in BasePlayer.activePlayerList)
+            {
+                if (player == null || !player.IsConnected) continue;
+                player.SendConsoleCommand("chat.add", channel, _config.AvatarSteamId, AdminMessage("Admin.Message", player, task.Name, content));
+            }
             return TaskResult.Ok();
         }
+
+        private string AdminMessage(string key, BasePlayer player, string sender, string content) =>
+            Message(key, player, string.IsNullOrEmpty(sender) ? Message("Admin.DefaultName", player) : sender, content);
 
         private TaskResult HandleCommandTask(JToken raw)
         {
@@ -4788,10 +4612,10 @@ namespace Oxide.Plugins
             if (task == null || string.IsNullOrEmpty(task.SteamId))
                 return TaskResult.Fail("NO_TARGET", "steamId missing");
 
-            if (!TryResolvePunishmentExpiry(task.DurationSeconds, task.ExpiresAt, out _, out string announceDuration))
+            if (!TryResolvePunishmentExpiry(task.DurationSeconds, task.ExpiresAt, out _, out TimeSpan? duration))
                 return TaskResult.Fail("ALREADY_EXPIRED", "ban expiry is in the past");
 
-            string reason = string.IsNullOrEmpty(task.Reason) ? "Banned" : task.Reason;
+            string reason = string.IsNullOrEmpty(task.Reason) ? Message("Ban.DefaultReason", null) : task.Reason;
 
             ConsoleSystem.Run(ConsoleSystem.Option.Server, "banid", task.SteamId, "RCore", reason);
 
@@ -4803,15 +4627,11 @@ namespace Oxide.Plugins
             _engine?.Queue?.ScheduleWriteCfg();
 
             var online = FindConnectedPlayer(task.SteamId);
-            if (online != null) online.Kick("Banned: " + reason);
+            if (online != null) online.Kick(Message("Ban.Kick", online, reason));
 
             if (task.Announce)
             {
-                AnnouncePublic(
-                    "Ban.Announced",
-                    DisplayName(task.PlayerName, task.SteamId),
-                    announceDuration,
-                    reason);
+                AnnouncePunishment("Ban.Announced", DisplayName(task.PlayerName, task.SteamId), duration, reason);
             }
 
             return TaskResult.Ok();
@@ -4848,21 +4668,17 @@ namespace Oxide.Plugins
             try
             {
                 if (ent is Signage signage)
-                    ClearSignageTextures(signage);
+                    signage.ClearContent();
                 else if (ent is PhotoFrame frame)
-                    ClearPhotoFrameTextures(frame);
+                    frame.ClearContent();
                 else if (ent is CarvablePumpkin pumpkin)
-                    ClearPumpkinTextures(pumpkin);
+                    pumpkin.ClearContent();
                 else if (ent is BaseSculpture sculpture)
-                    ClearBaseSculpture(sculpture);
+                    sculpture.ClearContent();
                 else if (ent is PatternFirework firework)
                     ClearFireworkDesign(firework);
                 else if (ent is PaintedItemStorageEntity painted)
-                {
-                    if (!Members.ClearPaintedImage(painted))
-                        return TaskResult.Fail("UNSUPPORTED", "painted item image field not found on this build");
-                    painted.SendNetworkUpdate();
-                }
+                    painted.ClearContent();
                 else
                     return TaskResult.Fail("UNSUPPORTED", ent.ShortPrefabName ?? "entity");
             }
@@ -4874,7 +4690,6 @@ namespace Oxide.Plugins
             return TaskResult.Ok();
         }
 
-        // ApplyTattoo with an empty part clears it; the kept part is passed back unchanged (same CRC).
         private TaskResult ClearTattoo(string tattooNetId, int? textureIndex)
         {
             BasePlayer player;
@@ -4890,7 +4705,6 @@ namespace Oxide.Plugins
             byte[] body = null;
             try
             {
-                // face 0 clears the head (keep body), face 1 the body (keep head), -1 both.
                 if (face == 0 && !TryReadTattooPart(player, TattooBodyPart, player.tattooBodyCrc, out body))
                     return TaskResult.Fail("CLEAR_FAILED", "could not read the body tattoo to keep it");
                 if (face == 1 && !TryReadTattooPart(player, TattooHeadPart, player.tattooHeadCrc, out head))
@@ -4907,7 +4721,7 @@ namespace Oxide.Plugins
             return TaskResult.Ok();
         }
 
-        // Blur / unblur a player's tattoos: BaseEntity.Flags.Reserved15, as `entid blur` and Facepunch moderation set it.
+        // same flag as entid blur
         private TaskResult HandleDrawingBlurTask(JToken raw)
         {
             var task = Parse<DrawingBlurTaskDto>(raw);
@@ -4933,7 +4747,7 @@ namespace Oxide.Plugins
             return TaskResult.Ok();
         }
 
-        // Tattoos stay on sleepers, so the owner may be offline but still in the world.
+        // sleepers keep their tattoos
         private static bool TryResolveTattooOwner(string tattooNetId, out BasePlayer player, out TaskResult error)
         {
             player = null;
@@ -5008,8 +4822,9 @@ namespace Oxide.Plugins
 
             try
             {
-                if (!ClearCassetteAudio(ent))
-                    return TaskResult.Fail("UNSUPPORTED", ent.ShortPrefabName ?? "entity");
+                var cassette = ent as Cassette;
+                if (cassette == null) return TaskResult.Fail("UNSUPPORTED", ent.ShortPrefabName ?? "entity");
+                cassette.ClearContent();
                 _engine?.Audio?.ForgetCrc(task.EntityNetId);
                 return TaskResult.Ok();
             }
@@ -5046,63 +4861,11 @@ namespace Oxide.Plugins
             return true;
         }
 
-        private static bool ClearCassetteAudio(BaseEntity entity)
-        {
-            if (entity == null || entity.IsDestroyed || !ContentIndex.IsCassette(entity)) return false;
-
-            uint previous = Members.CassetteAudioIdOf(entity);
-            Members.ClearCassetteAudioId(entity);
-            if (previous != 0 && entity.net != null) Members.RemoveAudioBlob(entity.net.ID);
-
-            entity.SendNetworkUpdate();
-            return true;
-        }
-
-        private static void ClearSignageTextures(Signage signage)
-        {
-            if (signage.net == null) return;
-            ZeroAll(signage.textureIDs);
-            ZeroAll(((ISignage)signage).GetTextureCRCs());
-            signage.SendNetworkUpdate();
-        }
-
-        private static void ClearPhotoFrameTextures(PhotoFrame frame)
-        {
-            if (frame.net == null) return;
-            Members.ClearPhotoOverlay(frame);
-            ZeroAll(((ISignage)frame).GetTextureCRCs());
-            frame.SendNetworkUpdate();
-        }
-
-        private static void ClearPumpkinTextures(CarvablePumpkin pumpkin)
-        {
-            if (pumpkin.net == null) return;
-            ZeroAll(Members.PumpkinTextureIds(pumpkin));
-            pumpkin.SendNetworkUpdate();
-        }
-
-        private static void ClearBaseSculpture(BaseSculpture sculpture)
-        {
-            if (sculpture.IsDestroyed) return;
-            if (Members.ResetSculpture(sculpture))
-            {
-                sculpture.SendNetworkUpdate();
-                return;
-            }
-            sculpture.Kill();
-        }
-
         private static void ClearFireworkDesign(PatternFirework firework)
         {
             var stars = firework.Design?.stars;
             if (stars != null) stars.Clear();
             firework.SendNetworkUpdate();
-        }
-
-        private static void ZeroAll(uint[] ids)
-        {
-            if (ids == null) return;
-            for (int i = 0; i < ids.Length; i++) ids[i] = 0;
         }
 
         private TaskResult HandleMuteTask(JToken raw)
@@ -5112,21 +4875,17 @@ namespace Oxide.Plugins
                 return TaskResult.Fail("NO_TARGET", "steamId missing");
 
             string muteExpiresAt;
-            string announceDuration;
-            if (!TryResolvePunishmentExpiry(task.DurationSeconds, task.ExpiresAt, out muteExpiresAt, out announceDuration))
+            TimeSpan? duration;
+            if (!TryResolvePunishmentExpiry(task.DurationSeconds, task.ExpiresAt, out muteExpiresAt, out duration))
                 return TaskResult.Fail("ALREADY_EXPIRED", "mute expiry is in the past");
 
-            string reason = string.IsNullOrEmpty(task.Reason) ? "Rule Violation" : task.Reason;
+            string reason = string.IsNullOrEmpty(task.Reason) ? Message("Mute.DefaultReason", null) : task.Reason;
             bool alreadyMuted = IsMuted(task.SteamId);
             ApplyMute(task.SteamId, reason, muteExpiresAt, task.PlayerName, notify: !alreadyMuted);
 
             if (task.Announce && !alreadyMuted)
             {
-                AnnouncePublic(
-                    "Mute.Announced",
-                    DisplayName(task.PlayerName, task.SteamId),
-                    announceDuration,
-                    reason);
+                AnnouncePunishment("Mute.Announced", DisplayName(task.PlayerName, task.SteamId), duration, reason);
             }
 
             return TaskResult.Ok();
@@ -5183,7 +4942,6 @@ namespace Oxide.Plugins
             }
             else
             {
-                // no coords used to mean 0,0,0
                 return TaskResult.Fail("NO_DESTINATION", "targetSteamId or x/y/z required");
             }
 
@@ -5224,8 +4982,7 @@ namespace Oxide.Plugins
                 error = TaskResult.Fail("BAD_STEAMID", steamId);
                 return false;
             }
-            // FindByID sometimes misses connected players
-            player = FindConnectedPlayer(uid.ToString(CultureInfo.InvariantCulture));
+            player = FindConnectedPlayer(uid);
             if (player == null)
             {
                 error = TaskResult.Fail("PLAYER_OFFLINE", offlineMessage);
@@ -5320,8 +5077,6 @@ namespace Oxide.Plugins
 
         #region Addon Runtime
 
-        // Addon logic lives in the backend, the plugin only runs the primitives below.
-
         private const int RuntimeVersion = 1;
         private const string RuntimeFileName = "RCore/runtime";
         private const int CommandTimeoutSeconds = 5;
@@ -5356,7 +5111,7 @@ namespace Oxide.Plugins
         {
             [JsonProperty("manifestVersion")] public string ManifestVersion;
             [JsonProperty("manifest")] public JObject Manifest;
-            // group -> steamIds we added ourselves, only these get removed
+            // only members added by us
             [JsonProperty("managed")] public Dictionary<string, List<string>> Managed = new Dictionary<string, List<string>>();
         }
 
@@ -5464,7 +5219,6 @@ namespace Oxide.Plugins
             private float _lastEventsFlush;
             private bool _storeDirty;
 
-            // 1s tick for schedules, delayed join rules and event flush
             protected override float Interval => 1f;
 
             public RuntimeCapabilityDto Capability() => new RuntimeCapabilityDto
@@ -5487,7 +5241,7 @@ namespace Oxide.Plugins
                         if (TryReadManifest(_store.Manifest, out cached, out error)) Apply(cached);
                         else
                         {
-                            WarnThrottled("runtime", $"cached manifest ignored: {error}");
+                            WarnThrottled("runtime", $"saved addon settings ignored: {error}");
                             _store.Manifest = null;
                             _store.ManifestVersion = null;
                         }
@@ -5520,16 +5274,14 @@ namespace Oxide.Plugins
                 if (_storeDirty) SaveStore();
             }
 
-
-            public void ApplyFromBackend(JObject manifestJson, string version)
+            public void ApplyManifest(JObject manifestJson, string version)
             {
                 if (manifestJson == null || string.IsNullOrEmpty(version)) return;
                 RuntimeManifest parsed;
                 string error;
                 if (!TryReadManifest(manifestJson, out parsed, out error))
                 {
-                    // keep running the cached one
-                    WarnThrottled("runtime", $"manifest {version} rejected: {error}");
+                    WarnThrottled("runtime", $"addon settings {version} rejected: {error}");
                     return;
                 }
 
@@ -5583,7 +5335,6 @@ namespace Oxide.Plugins
 
             private void Apply(RuntimeManifest next)
             {
-                // diff so unchanged commands stay registered
                 var wanted = new Dictionary<string, ManifestCommandDto>(StringComparer.OrdinalIgnoreCase);
                 foreach (var c in next.Commands) wanted[c.Name] = c;
 
@@ -5595,12 +5346,12 @@ namespace Oxide.Plugins
                 foreach (var pair in wanted)
                 {
                     if (_commands.ContainsKey(pair.Key)) { _commands[pair.Key] = pair.Value; continue; }
-                    if (Instance != null && Instance.IsChatCommandTakenByOther(pair.Key)) { _conflicts.Add(pair.Key); continue; }
+                    if (IsChatCommandTaken(pair.Key)) { _conflicts.Add(pair.Key); continue; }
                     if (RegisterCommand(pair.Key)) _commands[pair.Key] = pair.Value;
                     else _conflicts.Add(pair.Key);
                 }
 
-                // unchanged schedules keep their timing
+                // keep timers of unchanged schedules
                 float now = UnityEngine.Time.realtimeSinceStartup;
                 var previous = new Dictionary<string, ScheduleState>(StringComparer.Ordinal);
                 foreach (var s in _schedules) if (s.Def?.Id != null) previous[s.Def.Addon + "/" + s.Def.Id] = s;
@@ -5617,7 +5368,6 @@ namespace Oxide.Plugins
                 _events.Clear();
                 foreach (var e in next.Events) if (Array.IndexOf(RuntimeEventNames, e) >= 0) _events.Add(e);
 
-                // group removed from manifest -> drop memberships we added
                 var nextGroups = new HashSet<string>(next.Groups, StringComparer.Ordinal);
                 foreach (var g in new List<string>(_groups))
                     if (!nextGroups.Contains(g)) ReleaseGroup(g);
@@ -5627,11 +5377,9 @@ namespace Oxide.Plugins
                 _pendingRules.RemoveAll(p => !next.Rules.Exists(r => r.Id == p.Rule.Id && r.Addon == p.Rule.Addon));
                 _manifest = next;
 
-                // report conflicts now, not on the next full sync
                 if (_conflicts.Count > 0) Engine?.RequestFullSync(2f);
             }
 
-            // unlink only, not on reload
             public void ResetForUnlink()
             {
                 foreach (var g in new List<string>(Store.Managed.Keys)) ReleaseGroup(g);
@@ -5650,7 +5398,6 @@ namespace Oxide.Plugins
                 if (Instance == null || _store == null) return;
                 if (Instance.TrySave(RuntimeFileName, _store, "runtime")) _storeDirty = false;
             }
-
 
             private bool RegisterCommand(string name)
             {
@@ -5714,12 +5461,12 @@ namespace Oxide.Plugins
                 };
 
                 ulong uid = player.userID;
-                // not Send(): it allows one request in flight, commands from many players would get dropped
+                // Send() allows one request at a time
                 plugin.Request(CommandPath, JsonConvert.SerializeObject(request, Formatting.None), RequestMethod.POST,
                     (code, body) =>
                     {
                         if (this == null || Instance == null) return;
-                        var self = FindConnectedPlayer(uid.ToString(CultureInfo.InvariantCulture));
+                        var self = FindConnectedPlayer(uid);
                         if (self == null) return;
 
                         if (code < 200 || code >= 300)
@@ -5738,7 +5485,6 @@ namespace Oxide.Plugins
                     },
                     timeoutSeconds: CommandTimeoutSeconds);
             }
-
 
             private void RunDueSchedules(float now)
             {
@@ -5760,7 +5506,7 @@ namespace Oxide.Plugins
                     var run = _pendingRules[i];
                     if (now < run.DueAt) continue;
                     _pendingRules.RemoveAt(i);
-                    var player = FindConnectedPlayer(run.SteamId.ToString(CultureInfo.InvariantCulture));
+                    var player = FindConnectedPlayer(run.SteamId);
                     if (player == null) continue;
                     foreach (var action in run.Rule.Actions) Execute(action, player);
                 }
@@ -5806,14 +5552,12 @@ namespace Oxide.Plugins
                     _ => { _eventsInFlight = null; },
                     (code, body) =>
                     {
-                        // requeue once, buffer cap limits memory on long outages
                         if (_eventsInFlight != null) _eventBuffer.InsertRange(0, _eventsInFlight);
                         _eventsInFlight = null;
                         if (_eventBuffer.Count > MaxRuntimeEventsBuffered)
                             _eventBuffer.RemoveRange(0, _eventBuffer.Count - MaxRuntimeEventsBuffered);
                     });
             }
-
 
             public void ReconcileGroups(Dictionary<string, List<string>> desired)
             {
@@ -5842,7 +5586,7 @@ namespace Oxide.Plugins
                         _storeDirty = true;
                     }
 
-                    // backend only knows online players, keep offline ones
+                    // offline players are not in the list
                     for (int i = managed.Count - 1; i >= 0; i--)
                     {
                         string id = managed[i];
@@ -5875,7 +5619,6 @@ namespace Oxide.Plugins
                 Store.Managed.Remove(group);
                 _storeDirty = true;
             }
-
 
             public TaskResult Execute(JObject action, BasePlayer self)
             {
@@ -5923,7 +5666,6 @@ namespace Oxide.Plugins
                 }
                 else if (managed.Remove(steamId))
                 {
-                    // only remove what we added
                     plugin.permission.RemoveUserGroup(steamId, group);
                 }
                 _storeDirty = true;
@@ -5938,7 +5680,6 @@ namespace Oxide.Plugins
             return runtime.Execute(raw as JObject, null);
         }
 
-        // text rendered once per language, not per player
         private TaskResult RuntimeSendText(JObject action, BasePlayer self, bool toast)
         {
             var texts = action["texts"] as JObject;
@@ -6021,9 +5762,8 @@ namespace Oxide.Plugins
             string perm = spec.StartsWith("perm:", StringComparison.Ordinal) ? spec.Substring(5) : null;
             if (spec != "all" && group == null && perm == null) return null;
 
-            for (int i = 0; i < BasePlayer.activePlayerList.Count; i++)
+            foreach (var p in BasePlayer.activePlayerList)
             {
-                var p = BasePlayer.activePlayerList[i];
                 if (p == null || !p.IsConnected) continue;
                 if (group != null && !permission.UserHasGroup(p.UserIDString, group)) continue;
                 if (perm != null && !permission.UserHasPermission(p.UserIDString, perm)) continue;
@@ -6057,44 +5797,27 @@ namespace Oxide.Plugins
                 .Replace("{server.queue}", (queue?.queue?.Count ?? 0).ToString(CultureInfo.InvariantCulture));
         }
 
-        // allow color/size/b/i only
         private static string SanitizeRichText(string text)
         {
             if (string.IsNullOrEmpty(text) || text.IndexOf('<') < 0) return text;
             return RichTextTag.Replace(text, m => RichTextTags.Contains(m.Groups[1].Value) ? m.Value : "");
         }
 
-        // player names can contain rich text tags
         private static string SafePlayerName(string name)
         {
             if (string.IsNullOrEmpty(name)) return "";
             return name.Replace("<", "").Replace(">", "");
         }
 
-        // Oxide keeps chat commands in a private dict. If we can't read it (Carbon) assume free,
-        // Oxide logs a warning on replace anyway.
-        private bool IsChatCommandTakenByOther(string name)
+        // Oxide has no API for this
+        private static bool IsChatCommandTaken(string name)
         {
-            try
-            {
-                var library = cmd;
-                if (library == null) return false;
-                var field = library.GetType().GetField("chatCommands", BindingFlags.Instance | BindingFlags.NonPublic);
-                var dict = field?.GetValue(library) as IDictionary;
-                if (dict == null || !dict.Contains(name)) return false;
-                var entry = dict[name];
-                if (entry == null) return false;
-                var ownerMember = entry.GetType().GetField("Plugin") as MemberInfo ?? entry.GetType().GetProperty("Plugin");
-                object owner = ownerMember is FieldInfo
-                    ? ((FieldInfo)ownerMember).GetValue(entry)
-                    : (ownerMember as PropertyInfo)?.GetValue(entry, null);
-                return owner != null && !ReferenceEquals(owner, this);
-            }
-            catch (Exception ex)
-            {
-                WarnThrottled("runtime", $"command conflict probe unavailable: {ex.Message}");
-                return false;
-            }
+#if CARBON
+            var commands = Carbon.Community.Runtime.CommandManager;
+            return commands.Contains(commands.Chat, name, out _);
+#else
+            return false;
+#endif
         }
 
         #endregion
@@ -6103,7 +5826,7 @@ namespace Oxide.Plugins
 
         private void Request(string path, string body, RequestMethod method,
                              Action<int, string> onComplete, bool authenticated = true,
-                             bool isAutokick = false, int timeoutSeconds = 0)
+                             int timeoutSeconds = 0)
         {
             var pump = _engine?.Http;
             if (pump == null)
@@ -6118,22 +5841,24 @@ namespace Oxide.Plugins
                 return;
             }
 
-            var lane = isAutokick ? HttpLane.Auth : InferHttpLane(path);
-
-            pump.Enqueue(
-                BuildUrl(path),
-                ToHttpVerb(method),
-                BuildHeaders(authenticated),
-                body,
-                onComplete,
-                lane,
-                timeoutSeconds: timeoutSeconds);
+            pump.Enqueue(new HttpJob
+            {
+                Url = BuildUrl(path),
+                Method = ToHttpVerb(method),
+                Headers = BuildHeaders(authenticated),
+                Body = body,
+                OnComplete = onComplete,
+                Lane = LaneFor(path),
+                TimeoutSeconds = timeoutSeconds
+            });
         }
 
-        private static HttpLane InferHttpLane(string path)
+        private static HttpLane LaneFor(string path)
         {
             switch (path)
             {
+                case AutokickCheckPath:
+                    return HttpLane.Auth;
                 case PairPath:
                 case VerifyPath:
                 case HeartbeatPath:
@@ -6147,22 +5872,10 @@ namespace Oxide.Plugins
             }
         }
 
-        private static string ToHttpVerb(RequestMethod method)
-        {
-            switch (method)
-            {
-                case RequestMethod.GET: return UnityWebRequest.kHttpVerbGET;
-                default: return UnityWebRequest.kHttpVerbPOST;
-            }
-        }
+        private static string ToHttpVerb(RequestMethod method) =>
+            method == RequestMethod.GET ? UnityWebRequest.kHttpVerbGET : UnityWebRequest.kHttpVerbPOST;
 
-        private string BuildUrl(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path)) path = "/";
-            path = path.Trim();
-            if (!path.StartsWith("/")) path = "/" + path;
-            return ApiBaseUrl + path;
-        }
+        private static string BuildUrl(string path) => ApiBaseUrl + path;
 
         private Dictionary<string, string> BuildHeaders(bool authenticated)
         {
@@ -6173,27 +5886,42 @@ namespace Oxide.Plugins
                 ["X-RCore-Version"] = Version.ToString()
             };
 
-            if (authenticated) headers["X-API-Key"] = _identity?.ApiKey ?? "";
+            if (authenticated)
+            {
+                headers["X-API-Key"] = _identity?.ApiKey ?? "";
+                headers["X-RCore-Instance"] = InstanceId();
+            }
             return headers;
         }
 
-        // auth lane separate so chat flood can't delay autokick
+        // a copied server has the same key but another port or start time
+        private string InstanceId()
+        {
+            if (_instanceId == null)
+            {
+                long started = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)UnityEngine.Time.realtimeSinceStartup;
+                _instanceId = $"{ConVar.Server.port}:{started}";
+            }
+            return _instanceId;
+        }
+
+        // autokick checks get their own lane
         private enum HttpLane { Auth, Control, Bulk }
+
+        private class HttpJob
+        {
+            public string Url;
+            public string Method;
+            public Dictionary<string, string> Headers;
+            public string Body;
+            public byte[] BinaryBody;
+            public Action<int, string> OnComplete;
+            public HttpLane Lane;
+            public int TimeoutSeconds;
+        }
 
         private class HttpPump : MonoBehaviour
         {
-            private class HttpJob
-            {
-                public string Url;
-                public string Method;
-                public Dictionary<string, string> Headers;
-                public string Body;
-                public byte[] BinaryBody;
-                public Action<int, string> OnComplete;
-                public HttpLane Lane;
-                public int TimeoutSeconds;
-            }
-
             private readonly Queue<HttpJob> _authQueue = new Queue<HttpJob>();
             private readonly Queue<HttpJob> _controlQueue = new Queue<HttpJob>();
             private readonly Queue<HttpJob> _bulkQueue = new Queue<HttpJob>();
@@ -6202,35 +5930,16 @@ namespace Oxide.Plugins
             private int _authInFlight;
             private bool _destroyed;
 
-            public void Enqueue(string url, string method, Dictionary<string, string> headers,
-                                string body, Action<int, string> onComplete, HttpLane lane,
-                                byte[] binaryBody = null, int timeoutSeconds = 0)
+            public void Enqueue(HttpJob job)
             {
-                if (_destroyed)
+                var queue = QueueFor(job.Lane);
+                if (_destroyed || queue.Count >= DepthLimitFor(job.Lane))
                 {
-                    onComplete?.Invoke(0, null);
+                    job.OnComplete?.Invoke(0, null);
                     return;
                 }
 
-                var target = QueueFor(lane);
-                int depthLimit = DepthLimitFor(lane);
-                if (target.Count >= depthLimit)
-                {
-                    onComplete?.Invoke(0, null);
-                    return;
-                }
-
-                target.Enqueue(new HttpJob
-                {
-                    Url = url,
-                    Method = method,
-                    Headers = headers,
-                    Body = body,
-                    BinaryBody = binaryBody,
-                    OnComplete = onComplete,
-                    Lane = lane,
-                    TimeoutSeconds = timeoutSeconds
-                });
+                queue.Enqueue(job);
                 Pump();
             }
 
@@ -6290,7 +5999,7 @@ namespace Oxide.Plugins
                     {
                         downloadHandler = new DownloadHandlerBuffer(),
                         timeout = timeout,
-                        redirectLimit = 0 // no redirects, keep api key on same host
+                        redirectLimit = 0 // don't leak the key to another host
                     };
 
                     if (job.BinaryBody != null && job.BinaryBody.Length > 0)
@@ -6320,6 +6029,7 @@ namespace Oxide.Plugins
                     yield break;
                 }
 
+                float startedAt = UnityEngine.Time.realtimeSinceStartup;
                 yield return request.SendWebRequest();
 
                 try
@@ -6327,6 +6037,8 @@ namespace Oxide.Plugins
                     if (request.result == UnityWebRequest.Result.ConnectionError
                         || request.result == UnityWebRequest.Result.DataProcessingError)
                     {
+                        float elapsed = UnityEngine.Time.realtimeSinceStartup - startedAt;
+                        WarnThrottled("http-lost", $"{job.Method} {job.Url} failed after {elapsed:0.0}s: {request.error}");
                         code = 0;
                         text = null;
                     }
@@ -6493,8 +6205,8 @@ namespace Oxide.Plugins
 
             if (batch.Count == 0) return;
 
-            for (int i = 0; i < taken.Count; i++)
-                _policyPending.Remove(taken[i]);
+            foreach (var steamId in taken)
+                _policyPending.Remove(steamId);
 
             _policyInFlight = true;
             int keyGen = _keyGeneration;
@@ -6520,21 +6232,17 @@ namespace Oxide.Plugins
 
                     _policyFailures = Math.Min(_policyFailures + 1, MaxPolicyAttempts);
                     RequeuePolicyBatch(batch, code);
-                }, true, true);
+                });
         }
 
         private void RequeuePolicyBatch(List<AutokickPlayerDto> batch, int code)
         {
-            if (batch == null || batch.Count == 0) return;
-
             bool retry = IsTransientHttpFailure(code) && _policyFailures < MaxPolicyAttempts;
             if (!retry)
             {
-                for (int i = 0; i < batch.Count; i++)
+                foreach (var p in batch)
                 {
-                    var p = batch[i];
-                    if (p == null || string.IsNullOrEmpty(p.SteamId)) continue;
-                    StoreAutokickCache(p.SteamId, p.Ip ?? "0.0.0.0", AutokickOutcome.Allow, null);
+                    StoreAutokickCache(p.SteamId, p.Ip, AutokickOutcome.Allow, null);
                 }
                 _policyFailures = 0;
                 return;
@@ -6544,21 +6252,19 @@ namespace Oxide.Plugins
             timer.Once(delay, () =>
             {
                 if (Instance == null || !IsLinked) return;
-                for (int i = 0; i < batch.Count; i++)
+                foreach (var p in batch)
                 {
-                    var p = batch[i];
-                    if (p == null || string.IsNullOrEmpty(p.SteamId)) continue;
                     PolicyPending existing;
                     if (_policyPending.TryGetValue(p.SteamId, out existing) && existing != null)
                     {
-                        existing.Ip = p.Ip ?? existing.Ip;
+                        existing.Ip = p.Ip;
                         existing.Attempts++;
                         continue;
                     }
                     if (_policyPending.Count >= MaxPolicyPending) break;
                     _policyPending[p.SteamId] = new PolicyPending
                     {
-                        Ip = p.Ip ?? "0.0.0.0",
+                        Ip = p.Ip,
                         EnqueuedAt = UnityEngine.Time.realtimeSinceStartup,
                         Attempts = 1
                     };
@@ -6571,27 +6277,23 @@ namespace Oxide.Plugins
             var bySteam = new Dictionary<string, AutokickDecisionDto>(StringComparer.Ordinal);
             if (parsed?.Decisions != null)
             {
-                for (int i = 0; i < parsed.Decisions.Count; i++)
+                foreach (var d in parsed.Decisions)
                 {
-                    var d = parsed.Decisions[i];
                     if (d == null || string.IsNullOrEmpty(d.SteamId)) continue;
                     bySteam[d.SteamId] = d;
                 }
             }
 
-            for (int i = 0; i < sent.Count; i++)
+            foreach (var p in sent)
             {
-                var p = sent[i];
-                if (p == null || string.IsNullOrEmpty(p.SteamId)) continue;
-
                 AutokickDecisionDto d;
                 if (!bySteam.TryGetValue(p.SteamId, out d) || d == null)
                 {
-                    StoreAutokickCache(p.SteamId, p.Ip ?? "0.0.0.0", AutokickOutcome.Allow, null);
+                    StoreAutokickCache(p.SteamId, p.Ip, AutokickOutcome.Allow, null);
                     continue;
                 }
 
-                string decidedIp = string.IsNullOrEmpty(d.Ip) ? (p.Ip ?? "0.0.0.0") : d.Ip;
+                string decidedIp = string.IsNullOrEmpty(d.Ip) ? p.Ip : d.Ip;
                 if (d.Kick)
                 {
                     StoreAutokickCache(p.SteamId, decidedIp, AutokickOutcome.Deny, d.Reason);
@@ -6689,7 +6391,7 @@ namespace Oxide.Plugins
 
         private void StoreAutokickCache(string steamId, string ip, AutokickOutcome outcome, string reason)
         {
-            PruneAutokickCache(force: _autokickCache.Count >= MaxAutokickCacheEntries);
+            if (_autokickCache.Count >= MaxAutokickCacheEntries) PruneAutokickCache();
             _autokickCache[steamId] = new AutokickCacheEntry
             {
                 Ip = ip,
@@ -6699,10 +6401,8 @@ namespace Oxide.Plugins
             };
         }
 
-        private void PruneAutokickCache(bool force = false)
+        private void PruneAutokickCache()
         {
-            if (!force && _autokickCache.Count < MaxAutokickCacheEntries) return;
-
             float now = UnityEngine.Time.realtimeSinceStartup;
             var stale = new List<string>();
             foreach (var pair in _autokickCache)
@@ -6719,30 +6419,26 @@ namespace Oxide.Plugins
             for (int i = 0; i < remove; i++) _autokickCache.Remove(ordered[i].Key);
         }
 
-        private bool CloseConnection(string steamId, string reason)
+        private void CloseConnection(string steamId, string reason)
         {
             if (!ulong.TryParse(steamId, out ulong targetUserId))
-                return false;
-
-            if (string.IsNullOrEmpty(reason))
-                reason = lang.GetMessage("Autokick.Default", this, steamId);
+                return;
 
             var player = BasePlayer.FindByID(targetUserId);
             if (player != null && player.IsConnected)
             {
                 player.Kick(reason);
-                return true;
+                return;
             }
 
             Network.Connection connection = FindConnection(targetUserId);
             if (connection != null)
             {
                 Network.Net.sv.Kick(connection, reason);
-                return true;
+                return;
             }
 
             _pendingKick[targetUserId] = reason;
-            return true;
         }
 
         private static Network.Connection FindConnection(ulong userid)
@@ -6750,9 +6446,8 @@ namespace Oxide.Plugins
             var authList = ConnectionAuth.m_AuthConnection;
             if (authList != null)
             {
-                for (int i = 0; i < authList.Count; i++)
+                foreach (var c in authList)
                 {
-                    var c = authList[i];
                     if (c != null && c.userid == userid) return c;
                 }
             }
@@ -6762,17 +6457,15 @@ namespace Oxide.Plugins
             {
                 if (queue.joining != null)
                 {
-                    for (int i = 0; i < queue.joining.Count; i++)
+                    foreach (var c in queue.joining)
                     {
-                        var c = queue.joining[i];
                         if (c != null && c.userid == userid) return c;
                     }
                 }
                 if (queue.queue != null)
                 {
-                    for (int i = 0; i < queue.queue.Count; i++)
+                    foreach (var c in queue.queue)
                     {
-                        var c = queue.queue[i];
                         if (c != null && c.userid == userid) return c;
                     }
                 }
@@ -6781,9 +6474,8 @@ namespace Oxide.Plugins
             var steamWaiting = Auth_Steam.waitingList;
             if (steamWaiting != null)
             {
-                for (int i = 0; i < steamWaiting.Count; i++)
+                foreach (var c in steamWaiting)
                 {
-                    var c = steamWaiting[i];
                     if (c != null && c.userid == userid) return c;
                 }
             }
@@ -6886,9 +6578,8 @@ namespace Oxide.Plugins
                     continue;
 
                 var members = new List<string>(team.members.Count);
-                for (int i = 0; i < team.members.Count; i++)
+                foreach (var id in team.members)
                 {
-                    ulong id = team.members[i];
                     if (!IsRealSteamId(id)) continue;
                     members.Add(id.ToString());
                 }
@@ -6953,7 +6644,7 @@ namespace Oxide.Plugins
         public void RCore_Mute(string steamId, string reason, string expiresAt)
         {
             if (string.IsNullOrEmpty(steamId)) return;
-            ApplyMute(steamId, string.IsNullOrEmpty(reason) ? "Rule Violation" : reason, expiresAt, null);
+            ApplyMute(steamId, string.IsNullOrEmpty(reason) ? Message("Mute.DefaultReason", null) : reason, expiresAt, null);
         }
 
         public void RCore_Unmute(string steamId)
@@ -7043,6 +6734,28 @@ namespace Oxide.Plugins
             [JsonProperty("teamChangesInFlight")]
             public List<JToken> TeamChangesInFlight { get => InFlight[5]; set => InFlight[5] = value ?? new List<JToken>(); }
 
+            [JsonIgnore]
+            public int Count
+            {
+                get
+                {
+                    int count = 0;
+                    for (int i = 0; i < SpoolKindCount; i++) count += Pending[i].Count + InFlight[i].Count;
+                    return count;
+                }
+            }
+
+            public SpoolStore Copy()
+            {
+                var copy = new SpoolStore();
+                for (int i = 0; i < SpoolKindCount; i++)
+                {
+                    copy.Pending[i].AddRange(Pending[i]);
+                    copy.InFlight[i].AddRange(InFlight[i]);
+                }
+                return copy;
+            }
+
             private static List<JToken>[] AllocBuckets()
             {
                 var arr = new List<JToken>[SpoolKindCount];
@@ -7050,83 +6763,58 @@ namespace Oxide.Plugins
                 return arr;
             }
 
-            private void EnsureBuckets()
+            // Json.NET parses ISO strings into DateTime on load
+            public void RestoreDateStrings()
             {
-                if (Pending == null || Pending.Length != SpoolKindCount) Pending = AllocBuckets();
-                if (InFlight == null || InFlight.Length != SpoolKindCount) InFlight = AllocBuckets();
                 for (int i = 0; i < SpoolKindCount; i++)
                 {
-                    if (Pending[i] == null) Pending[i] = new List<JToken>();
-                    if (InFlight[i] == null) InFlight[i] = new List<JToken>();
+                    foreach (var token in Pending[i]) RestoreDateStrings(token);
+                    foreach (var token in InFlight[i]) RestoreDateStrings(token);
                 }
             }
 
-            public void Normalize()
+            private static void RestoreDateStrings(JToken token)
             {
-                EnsureBuckets();
-                for (int i = 0; i < SpoolKindCount; i++)
+                var value = token as JValue;
+                if (value != null)
                 {
-                    Pending[i] = ClampPending(Pending[i]);
-                    InFlight[i] = EnsureList(InFlight[i]);
+                    if (value.Value is DateTime)
+                        value.Value = ((DateTime)value.Value).ToString("o", CultureInfo.InvariantCulture);
+                    return;
                 }
+
+                if (token == null) return;
+                foreach (var child in token.Children()) RestoreDateStrings(child);
             }
 
             public bool ReclaimInFlight()
             {
-                EnsureBuckets();
-                bool dirty = false;
+                bool reclaimed = false;
                 for (int i = 0; i < SpoolKindCount; i++)
-                    dirty |= ReclaimOne(Pending[i], InFlight[i]);
-                if (dirty) Normalize();
-                else
                 {
-                    for (int i = 0; i < SpoolKindCount; i++)
-                        Pending[i] = ClampPending(Pending[i]);
+                    if (InFlight[i].Count > 0)
+                    {
+                        Pending[i].InsertRange(0, InFlight[i]);
+                        InFlight[i].Clear();
+                        reclaimed = true;
+                    }
+
+                    int excess = Pending[i].Count - MaxBufferItems;
+                    if (excess > 0) Pending[i].RemoveRange(0, excess);
                 }
-                return dirty;
-            }
-
-            private static bool ReclaimOne(List<JToken> pending, List<JToken> inFlight)
-            {
-                if (pending == null || inFlight == null || inFlight.Count == 0) return false;
-                pending.InsertRange(0, inFlight);
-                inFlight.Clear();
-                return true;
-            }
-
-            private static List<JToken> EnsureList(List<JToken> source) =>
-                source ?? new List<JToken>();
-
-            private static List<JToken> ClampPending(List<JToken> source)
-            {
-                source = EnsureList(source);
-                if (source.Count <= MaxBufferItems) return source;
-                source.RemoveRange(0, source.Count - MaxBufferItems);
-                return source;
+                return reclaimed;
             }
         }
 
-        private readonly struct HitRecord
+        private struct HitRecord
         {
-            public readonly string InitiatorSteamId;
-            public readonly string InitiatorName;
-            public readonly string Weapon;
-            public readonly float Distance;
-            public readonly bool IsHeadshot;
-            public readonly string BodyPart;
-            public readonly float RecordedAt;
-
-            public HitRecord(string initiatorSteamId, string initiatorName, string weapon,
-                             float distance, bool isHeadshot, string bodyPart, float recordedAt)
-            {
-                InitiatorSteamId = initiatorSteamId;
-                InitiatorName = initiatorName;
-                Weapon = weapon;
-                Distance = distance;
-                IsHeadshot = isHeadshot;
-                BodyPart = bodyPart;
-                RecordedAt = recordedAt;
-            }
+            public string InitiatorSteamId;
+            public string InitiatorName;
+            public string Weapon;
+            public float Distance;
+            public bool IsHeadshot;
+            public string BodyPart;
+            public float RecordedAt;
         }
 
         private struct AfkTracker
@@ -7256,7 +6944,7 @@ namespace Oxide.Plugins
         {
             [JsonProperty("entityNetId")] public string EntityNetId { get; set; }
             [JsonProperty("drawingId")] public string DrawingId { get; set; }
-            // Tattoos only: 0 head, 1 body. Absent = both parts.
+            // null = both parts
             [JsonProperty("textureIndex")] public int? TextureIndex { get; set; }
         }
 
@@ -7302,24 +6990,63 @@ namespace Oxide.Plugins
             [JsonProperty("levelUrl", NullValueHandling = NullValueHandling.Ignore)] public string LevelUrl { get; set; }
         }
 
+        private class PlayerDtoWriter : JsonConverter
+        {
+            public override bool CanRead => false;
+
+            public override bool CanConvert(Type type) => type == typeof(PlayerDto);
+
+            public override object ReadJson(JsonReader reader, Type type, object existing, JsonSerializer serializer) =>
+                throw new NotSupportedException();
+
+            public override void WriteJson(JsonWriter writer, object value, JsonSerializer serializer)
+            {
+                var player = (PlayerDto)value;
+                writer.WriteStartObject();
+                writer.WritePropertyName("steamId"); writer.WriteValue(player.SteamId);
+                writer.WritePropertyName("name"); writer.WriteValue(player.Name);
+                writer.WritePropertyName("ip"); writer.WriteValue(player.Ip);
+                writer.WritePropertyName("ping"); writer.WriteValue(player.Ping);
+                writer.WritePropertyName("connectedSeconds"); writer.WriteValue(player.ConnectedSeconds);
+                writer.WritePropertyName("health"); writer.WriteValue(player.Health);
+                writer.WritePropertyName("isAdmin"); writer.WriteValue(player.IsAdmin);
+                writer.WritePropertyName("afkSeconds"); writer.WriteValue(player.AfkSeconds);
+                writer.WritePropertyName("status"); writer.WriteValue(player.Status);
+                WriteKnown(writer, "rustPremium", player.RustPremium);
+                WriteKnown(writer, "rustVerified", player.RustVerified);
+                WriteKnown(writer, "rustPlusPaired", player.RustPlusPaired);
+                WriteKnown(writer, "rustPlusLocked", player.RustPlusLocked);
+                WriteKnown(writer, "rustPlusConnected", player.RustPlusConnected);
+                writer.WriteEndObject();
+            }
+
+            private static void WriteKnown(JsonWriter writer, string name, bool? value)
+            {
+                if (!value.HasValue) return;
+                writer.WritePropertyName(name);
+                writer.WriteValue(value.Value);
+            }
+        }
+
+        // update PlayerDtoWriter too
+        [JsonConverter(typeof(PlayerDtoWriter))]
         private class PlayerDto
         {
-            [JsonProperty("steamId")] public string SteamId { get; set; }
-            [JsonProperty("name")] public string Name { get; set; }
-            [JsonProperty("ip")] public string Ip { get; set; }
-            [JsonProperty("ping")] public int Ping { get; set; }
-            [JsonProperty("connectedSeconds")] public long ConnectedSeconds { get; set; }
-            [JsonProperty("health")] public float Health { get; set; }
-            [JsonProperty("isAdmin")] public bool IsAdmin { get; set; }
-            [JsonProperty("afkSeconds")] public long AfkSeconds { get; set; }
-            [JsonProperty("status")] public string Status { get; set; }
+            public string SteamId { get; set; }
+            public string Name { get; set; }
+            public string Ip { get; set; }
+            public int Ping { get; set; }
+            public long ConnectedSeconds { get; set; }
+            public float Health { get; set; }
+            public bool IsAdmin { get; set; }
+            public long AfkSeconds { get; set; }
+            public string Status { get; set; }
 
-            // Rust account status. Null = unknown, and then not sent at all.
-            [JsonProperty("rustPremium", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPremium { get; set; }
-            [JsonProperty("rustVerified", NullValueHandling = NullValueHandling.Ignore)] public bool? RustVerified { get; set; }
-            [JsonProperty("rustPlusPaired", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusPaired { get; set; }
-            [JsonProperty("rustPlusLocked", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusLocked { get; set; }
-            [JsonProperty("rustPlusConnected", NullValueHandling = NullValueHandling.Ignore)] public bool? RustPlusConnected { get; set; }
+            public bool? RustPremium { get; set; }
+            public bool? RustVerified { get; set; }
+            public bool? RustPlusPaired { get; set; }
+            public bool? RustPlusLocked { get; set; }
+            public bool? RustPlusConnected { get; set; }
         }
 
         private class ChatItemDto
@@ -7362,7 +7089,6 @@ namespace Oxide.Plugins
 
             [JsonProperty("killerSteamId", NullValueHandling = NullValueHandling.Ignore)] public string KillerSteamId { get; set; }
             [JsonProperty("killerName", NullValueHandling = NullValueHandling.Ignore)] public string KillerName { get; set; }
-            [JsonProperty("killerPrefab", NullValueHandling = NullValueHandling.Ignore)] public string KillerPrefab { get; set; }
             [JsonProperty("killerPos", NullValueHandling = NullValueHandling.Ignore)] public Vec3Dto KillerPos { get; set; }
 
             [JsonProperty("weapon")] public string Weapon { get; set; }
@@ -7372,8 +7098,6 @@ namespace Oxide.Plugins
 
             [JsonProperty("combatLog", NullValueHandling = NullValueHandling.Ignore)]
             public List<CombatLogEventDto> CombatLog { get; set; }
-
-            [JsonProperty("raw", NullValueHandling = NullValueHandling.Ignore)] public JToken Raw { get; set; }
         }
 
         private class CombatLogEventDto
@@ -7738,27 +7462,6 @@ namespace Oxide.Plugins
             return info.damageTypes.GetMajorityDamageType().ToString();
         }
 
-        private static bool IsEnvironmentDamage(Rust.DamageType type)
-        {
-            switch (type)
-            {
-                case Rust.DamageType.Fall:
-                case Rust.DamageType.Hunger:
-                case Rust.DamageType.Thirst:
-                case Rust.DamageType.Cold:
-                case Rust.DamageType.Drowned:
-                case Rust.DamageType.Heat:
-                case Rust.DamageType.Bleeding:
-                case Rust.DamageType.Poison:
-                case Rust.DamageType.Radiation:
-                case Rust.DamageType.RadiationExposure:
-                case Rust.DamageType.ElectricShock:
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
         private static string ResolveCombatSteamId(ulong netId, Dictionary<ulong, string> idCache)
         {
             string cached;
@@ -7842,85 +7545,49 @@ namespace Oxide.Plugins
 
         private DeathEventDto BuildDeathEvent(BasePlayer victim, HitInfo info, bool hasWound, HitRecord wound)
         {
+            var killer = info?.InitiatorPlayer;
+            if (killer != null)
+            {
+                if (killer == victim || !IsRealSteamId(killer.userID)) return null;
+            }
+            else if (!hasWound) return null;
+
+            string damageType = MajorityDamage(info);
+            if (damageType == nameof(Rust.DamageType.Suicide)) return null;
+
             var death = new DeathEventDto
             {
                 EventId = NewEventId(),
                 ServerId = _identity.ServerId,
                 CreatedAt = UtcNow(),
+                DeathType = "pvp",
+                DamageType = damageType,
                 VictimSteamId = victim.UserIDString,
                 VictimName = victim.displayName ?? "Unknown",
                 VictimPos = Vec3Dto.From(victim.transform.position),
                 VictimSleeping = victim.IsSleeping(),
-                VictimWounded = victim.IsWounded(),
-                Weapon = WeaponName(info),
-                Distance = info?.ProjectileDistance ?? 0f,
-                IsHeadshot = info?.isHeadshot ?? false,
-                BodyPart = BodyPart(info),
-                DamageType = MajorityDamage(info)
+                VictimWounded = victim.IsWounded()
             };
-
-            var damageType = info?.damageTypes != null ? info.damageTypes.GetMajorityDamageType() : Rust.DamageType.Generic;
-            var killer = info?.InitiatorPlayer;
-            var initiator = info?.Initiator;
-
-            if (damageType == Rust.DamageType.Suicide || (killer != null && killer == victim))
-            {
-                death.DeathType = "suicide";
-                return death;
-            }
-
-            if (killer != null && IsRealSteamId(killer.userID))
-            {
-                death.DeathType = "pvp";
-                death.KillerSteamId = killer.UserIDString;
-                death.KillerName = killer.displayName ?? "Unknown";
-                death.KillerPos = Vec3Dto.From(killer.transform.position);
-                return death;
-            }
 
             if (killer != null)
             {
-                death.DeathType = "npc";
-                death.KillerName = killer.displayName ?? killer.ShortPrefabName;
-                death.KillerPrefab = killer.ShortPrefabName;
+                death.KillerSteamId = killer.UserIDString;
+                death.KillerName = killer.displayName ?? "Unknown";
                 death.KillerPos = Vec3Dto.From(killer.transform.position);
-                return death;
+                death.Weapon = WeaponName(info);
+                death.Distance = info.ProjectileDistance;
+                death.IsHeadshot = info.isHeadshot;
+                death.BodyPart = BodyPart(info);
             }
-
-            if (hasWound)
+            else
             {
-                death.DeathType = "pvp";
                 death.KillerSteamId = wound.InitiatorSteamId;
                 death.KillerName = wound.InitiatorName;
                 death.Weapon = wound.Weapon;
                 death.Distance = wound.Distance;
                 death.IsHeadshot = wound.IsHeadshot;
                 death.BodyPart = wound.BodyPart;
-                return death;
             }
-
-            if (initiator != null)
-            {
-                death.DeathType = "entity";
-                death.KillerPrefab = initiator.ShortPrefabName;
-                death.KillerName = initiator.ShortPrefabName;
-                death.KillerPos = Vec3Dto.From(initiator.transform.position);
-                return death;
-            }
-
-            if (IsEnvironmentDamage(damageType))
-            {
-                death.DeathType = "environment";
-                return death;
-            }
-
-            death.DeathType = "unknown";
-            death.Raw = JToken.FromObject(new
-            {
-                damageType = damageType.ToString(),
-                hasInfo = info != null,
-                weapon = death.Weapon
-            });
             return death;
         }
 
@@ -7944,13 +7611,12 @@ namespace Oxide.Plugins
         private static bool TryGetChatBody(string text, out string body)
         {
             body = "";
-            // Runs for every client console command; every say command starts with "chat.".
+            // runs on every client console command
             if (text == null || text.Length < 8 || (text[0] != 'c' && text[0] != 'C')) return false;
 
             string matched = null;
-            for (int i = 0; i < ChatSayCommands.Length; i++)
+            foreach (var cmd in ChatSayCommands)
             {
-                string cmd = ChatSayCommands[i];
                 if (!text.StartsWith(cmd, StringComparison.OrdinalIgnoreCase)) continue;
                 if (text.Length != cmd.Length && !char.IsWhiteSpace(text[cmd.Length])) continue;
                 matched = cmd;
@@ -8000,9 +7666,9 @@ namespace Oxide.Plugins
             MuteInfo mute;
             if (!TryGetActiveMuteInfo(steamId, out mute)) return false;
 
-            reason = mute.Reason ?? "Violation";
+            reason = mute.Reason ?? MessageFor("Mute.DefaultReason", steamId);
             if (formatRemaining)
-                timeRemaining = FormatTimeRemaining(mute.ExpiresAtParsed ?? ParseExpiry(mute.ExpiresAt));
+                timeRemaining = FormatTimeRemaining(mute.ExpiresAtParsed ?? ParseExpiry(mute.ExpiresAt), steamId);
             return true;
         }
 
@@ -8041,7 +7707,7 @@ namespace Oxide.Plugins
             player.SetPlayerFlag(BasePlayer.PlayerFlags.ChatMute, true);
             if (!notify) return;
 
-            string timeLeft = FormatTimeRemaining(ParseExpiry(expiresAt));
+            string timeLeft = FormatTimeRemaining(ParseExpiry(expiresAt), steamId);
             string notice = Message("Mute.Applied", player, reason, timeLeft);
             SendToast(player, notice);
             player.ChatMessage(notice);
@@ -8065,9 +7731,9 @@ namespace Oxide.Plugins
             player.ChatMessage(notice);
         }
 
-        private int SweepExpiredMutes()
+        private void SweepExpiredMutes()
         {
-            if (_mutes?.ActiveMutes == null || _mutes.ActiveMutes.Count == 0) return 0;
+            if (_mutes?.ActiveMutes == null || _mutes.ActiveMutes.Count == 0) return;
 
             var expired = new List<string>();
             foreach (var entry in _mutes.ActiveMutes)
@@ -8079,14 +7745,13 @@ namespace Oxide.Plugins
 
             foreach (var steamId in expired) ClearMute(steamId, true, save: false);
             if (expired.Count > 0) SaveMutes();
-            return expired.Count;
         }
 
         private DateTimeOffset? ParseExpiry(string expiresAt)
         {
             if (string.IsNullOrWhiteSpace(expiresAt)) return null;
 
-            // RustCore timestamps are UTC naive parse as UTC, not local server time
+            // RustCore dates are UTC
             if (long.TryParse(expiresAt, NumberStyles.Integer, CultureInfo.InvariantCulture, out long unixValue))
             {
                 return unixValue > 32503680000L
@@ -8104,58 +7769,37 @@ namespace Oxide.Plugins
             return null;
         }
 
-        private static string FormatTimeRemaining(DateTimeOffset? expires)
-        {
-            if (expires == null) return "Permanent";
+        private string FormatTimeRemaining(DateTimeOffset? expires, string steamId) =>
+            expires == null
+                ? MessageFor("Time.Permanent", steamId)
+                : FormatTimeSpan(expires.Value - DateTimeOffset.UtcNow, steamId);
 
-            var remaining = expires.Value - DateTimeOffset.UtcNow;
-            if (remaining.TotalSeconds <= 0) return "0s";
-            if (remaining.TotalDays >= 1) return $"{(int)remaining.TotalDays}d {remaining.Hours}h";
-            if (remaining.TotalHours >= 1) return $"{(int)remaining.TotalHours}h {remaining.Minutes}m";
-            return $"{remaining.Minutes}m {remaining.Seconds}s";
-        }
-
-        private string FormatAnnounceDuration(string expiresAt)
-        {
-            var expiry = ParseExpiry(expiresAt);
-            if (expiry == null) return "permanently";
-            return "for " + FormatTimeRemaining(expiry);
-        }
-
-        // Prefer durationSeconds (exact length from apply)
         private bool TryResolvePunishmentExpiry(
             int? durationSeconds,
             string expiresAt,
             out string resolvedExpiresAt,
-            out string announceDuration)
+            out TimeSpan? duration)
         {
             if (durationSeconds != null && durationSeconds.Value > 0)
             {
                 var expiry = DateTimeOffset.UtcNow.AddSeconds(durationSeconds.Value);
                 resolvedExpiresAt = expiry.ToString("o", CultureInfo.InvariantCulture);
-                announceDuration = "for " + FormatTimeSpan(TimeSpan.FromSeconds(durationSeconds.Value));
+                duration = TimeSpan.FromSeconds(durationSeconds.Value);
                 return true;
             }
 
-            var panelExpiry = ParseExpiry(expiresAt);
-            if (panelExpiry != null && DateTimeOffset.UtcNow >= panelExpiry.Value)
-            {
-                resolvedExpiresAt = expiresAt;
-                announceDuration = null;
-                return false;
-            }
-
+            // null = permanent
             resolvedExpiresAt = expiresAt;
-            announceDuration = FormatAnnounceDuration(expiresAt);
-            return true;
+            duration = ParseExpiry(expiresAt) - DateTimeOffset.UtcNow;
+            return duration == null || duration.Value > TimeSpan.Zero;
         }
 
-        private static string FormatTimeSpan(TimeSpan remaining)
+        private string FormatTimeSpan(TimeSpan remaining, string steamId)
         {
-            if (remaining.TotalSeconds <= 0) return "0s";
-            if (remaining.TotalDays >= 1) return $"{(int)remaining.TotalDays}d {remaining.Hours}h";
-            if (remaining.TotalHours >= 1) return $"{(int)remaining.TotalHours}h {remaining.Minutes}m";
-            return $"{remaining.Minutes}m {remaining.Seconds}s";
+            if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+            if (remaining.TotalDays >= 1) return MessageFor("Time.DaysHours", steamId, (int)remaining.TotalDays, remaining.Hours);
+            if (remaining.TotalHours >= 1) return MessageFor("Time.HoursMinutes", steamId, (int)remaining.TotalHours, remaining.Minutes);
+            return MessageFor("Time.MinutesSeconds", steamId, remaining.Minutes, remaining.Seconds);
         }
 
         private string ResolveDisplayIp()
@@ -8235,24 +7879,29 @@ namespace Oxide.Plugins
             return string.IsNullOrEmpty(playerName) ? steamId : playerName;
         }
 
-        private void AnnouncePublic(string key, params object[] args)
+        private void AnnouncePublic(string key, string name)
         {
-            PrintToChat(Message(key, null, args));
+            foreach (var player in BasePlayer.activePlayerList)
+                if (player != null && player.IsConnected) PrintToChat(player, Message(key, player, name));
+        }
+
+        private void AnnouncePunishment(string key, string name, TimeSpan? duration, string reason)
+        {
+            foreach (var player in BasePlayer.activePlayerList)
+            {
+                if (player == null || !player.IsConnected) continue;
+                string id = player.UserIDString;
+                string length = duration == null
+                    ? MessageFor("Time.Permanently", id)
+                    : MessageFor("Time.For", id, FormatTimeSpan(duration.Value, id));
+                PrintToChat(player, Message(key, player, name, length, reason));
+            }
         }
 
         private void SendToast(BasePlayer player, string message)
         {
             if (player == null || !player.IsConnected) return;
             player.SendConsoleCommand("gametip.showtoast", 0, message, "");
-        }
-
-        private void Broadcast(int channel, string message)
-        {
-            foreach (var player in BasePlayer.activePlayerList)
-            {
-                if (player == null || !player.IsConnected) continue;
-                player.SendConsoleCommand("chat.add", channel, _config.AvatarSteamId, message);
-            }
         }
 
         #endregion
